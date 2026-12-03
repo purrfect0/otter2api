@@ -8,33 +8,35 @@
 
 ## Установка
 
-Нужны [Node.js](https://nodejs.org/) 22.1 или новее, браузер на Chromium 120+ и аккаунт с доступом к [Otter Work](https://help.otter.ai/hc/en-us/articles/19682180167575-Otter-AI-Chat-Overview).
+Нужны браузер на Chromium 120+ и аккаунт с доступом к [Otter Work](https://help.otter.ai/hc/en-us/articles/19682180167575-Otter-AI-Chat-Overview).
 
-1. Склонируйте репозиторий или выберите **Code → Download ZIP** и распакуйте архив. Откройте PowerShell в папке с `package.json`.
+### Windows
 
-   ```powershell
-   npm.cmd ci --ignore-scripts
-   npm.cmd run setup
-   npm.cmd start
-   ```
+1. [Скачайте ZIP](https://github.com/purrfect0/otter2api/archive/refs/heads/main.zip), распакуйте его и дважды нажмите `Install.cmd`. Скрипт использует Node.js 22.1+ с npm, если он уже доступен. Иначе он скачает [Node.js 24 LTS](https://nodejs.org/en/blog/release/v24.23.0) для x64 или ARM64, проверит SHA‑256 и распакует его в `.runtime`. Права администратора не нужны.
+2. Выберите `1` для Codex, `2` для Antigravity или `3` для обоих. Шлюз запустится в том же окне. Откройте новый чат в Codex или обновите список MCP в Antigravity. Если у агента уже есть запись `otter2api` с другим путём, проверьте её по [ручной инструкции](#подключение-агента).
+3. Войдите в [Otter](https://otter.ai/). В том же профиле браузера откройте `chrome://extensions`, включите **Режим разработчика** и нажмите **Загрузить распакованное расширение**. Вставьте скопированный установщиком путь. [Инструкция Chromium](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
 
-   Оставьте это окно открытым. На macOS и Linux в этих командах используется `npm`.
+Держите окно шлюза открытым. В следующий раз запускайте `Start.cmd`. Для переустановки сначала закройте окно шлюза и запустите `Install.cmd` в той же папке. Оставьте папку на месте, поскольку браузер и MCP используют её абсолютный путь.
 
-2. Откройте [Otter](https://otter.ai/) и войдите в аккаунт. В том же профиле браузера откройте `chrome://extensions`, включите **Режим разработчика** и нажмите **Загрузить распакованное расширение**. Вставьте полный путь к папке `.runtime/extension`, который вывела команда `setup`. [Инструкция Chromium](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
+### Ручная установка на macOS и Linux
 
-3. Во втором окне PowerShell из папки проекта проверьте связь.
+Установите [Node.js](https://nodejs.org/) 22.1 или новее и выполните в папке проекта.
 
-   ```powershell
-   npm.cmd run ask -- --status
-   ```
+```sh
+npm ci --ignore-scripts
+npm run setup
+npm start
+```
 
-   Ожидаемые поля — `"browser_connected": true` и `"browser_work_ready": true`. Для сквозного теста выполните `npm.cmd run ask -- "Ответь одним словом OK."`. Он создаст один чат Work.
+Загрузите расширение из `.runtime/extension` и подключите агента по инструкции ниже. Проверить связь можно командой `npm run ask -- --status`. Поля `browser_connected` и `browser_work_ready` должны быть `true`.
 
 ## Подключение агента
 
+Эти шаги нужны при ручной установке или если автоматическое подключение пропущено.
+
 ### Codex
 
-Выполните из папки проекта, если установлен Codex CLI.
+Выполните из папки проекта в PowerShell, если установлен Codex CLI.
 
 ```powershell
 $node = (Get-Command node.exe).Source
@@ -42,11 +44,13 @@ $server = (Resolve-Path .\src\mcp.mjs).Path
 codex mcp add otter2api -- "$node" "$server"
 ```
 
+На macOS и Linux используйте `codex mcp add otter2api -- "$(command -v node)" "$PWD/src/mcp.mjs"`.
+
 Откройте новый чат Codex. Если используете настройку вручную, добавьте `[mcp_servers.otter2api]` в конфигурацию Codex и укажите абсолютный путь к Node.js в `command`, затем абсолютный путь к `src/mcp.mjs` в массиве `args`.
 
 ### Antigravity
 
-В IDE откройте **MCP Servers → Manage MCP Servers → View raw config**. Добавьте запись `otter2api` внутрь существующего объекта `mcpServers`. Ниже полный пример файла для одной записи. Замените пути на свои и обновите список MCP-серверов. [Документация Antigravity](https://antigravity.google/docs/ide-mcp)
+В IDE откройте **MCP Servers → Manage MCP Servers → View raw config**. Добавьте запись `otter2api` внутрь существующего объекта `mcpServers`. Ниже полный пример файла для одной записи. Замените пути на свои и обновите список MCP-серверов. [Документация Antigravity](https://antigravity.google/docs/mcp?tab=ide)
 
 ```json
 {
@@ -58,6 +62,8 @@ codex mcp add otter2api -- "$node" "$server"
   }
 }
 ```
+
+Если установщик скачал Node.js, используйте `node.exe` из `.runtime/node-v24.23.0-win-x64` или `.runtime/node-v24.23.0-win-arm64`.
 
 ## Первое задание
 
@@ -79,7 +85,8 @@ codex mcp add otter2api -- "$node" "$server"
 | Что видно | Что проверить |
 | --- | --- |
 | `browser_offline` | Запущен ли шлюз, открыто ли окно нужного профиля и включено ли расширение из `.runtime/extension`. |
-| `browser_upgrade_required` | Повторите `npm.cmd run setup` и перезагрузите карточку расширения в `chrome://extensions`. |
+| `browser_upgrade_required` | Повторите установку и перезагрузите карточку расширения в `chrome://extensions`. |
+| `EADDRINUSE` | Закройте окно ранее запущенного шлюза и снова откройте `Start.cmd`. |
 | `otter_login` или `otter_work_unavailable` | Вход в Otter в том же профиле и наличие режима Work на странице нового диалога. |
 | `otter_thread_empty` | Otter показал экран нового чата по старой ссылке. Проверьте аккаунт и доступ к истории. |
 | `otter_timeout` или `otter_idle_timeout` | Вызовите `otter_fetch_thread` по `job_id` и проверьте историю перед повторной отправкой. |

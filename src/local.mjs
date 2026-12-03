@@ -18,7 +18,7 @@ export async function loadSettings() {
   try {
     data = JSON.parse(await readFile(settingsFile, 'utf8'));
   } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('Run npm run setup from the Otter2API project first.');
+    if (error.code === 'ENOENT') throw new Error('Run Install.cmd on Windows or npm run setup from the Otter2API project first.');
     throw new Error(`Cannot read local settings at ${fileURLToPath(settingsFile)}.`);
   }
   const settings = settingsSchema.safeParse(data);
@@ -43,7 +43,7 @@ export async function apiRequest(path, body, clientSignal, query) {
   } catch (error) {
     if (clientSignal?.aborted) throw error;
     if (signal.aborted) throw new Error('Local request expired. Check Otter history before retrying.');
-    throw new Error(`Otter2API is unavailable at 127.0.0.1:${port}. Start it with npm start.`);
+    throw new Error(`Otter2API is unavailable at 127.0.0.1:${port}. Run Start.cmd on Windows or npm start.`);
   }
   const data = await response.json();
   if (!response.ok) throw new GatewayError(response.status, data.error?.code ?? 'gateway_error', data.error?.message ?? 'Otter2API request failed.');
