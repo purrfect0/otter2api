@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="180" viewBox="0 0 760 180" role="img" aria-labelledby="title description">
+  <title id="title">Otter2API</title>
+  <desc id="description">Codex or Antigravity sends a task through a local MCP bridge to Otter Work. The reply returns to the agent.</desc>
+  <rect x="1" y="1" width="758" height="178" rx="14" fill="#10181e" stroke="#30414b"/>
+  <g font-family="ui-monospace, Consolas, monospace">
+    <text x="28" y="38" font-size="21" font-weight="700" fill="#e1ecec">otter2api</text>
+    <text x="28" y="62" font-size="13" fill="#9cb1b8">local MCP bridge</text>
+    <text x="732" y="38" text-anchor="end" font-size="13" fill="#8be2c0">[ 127.0.0.1 ]</text>
+    <path d="M28 80H732" stroke="#30414b"/>
+    <g font-size="15" font-weight="600">
+      <text x="28" y="112" fill="#e1ecec">[ Codex / Antigravity ]</text>
+      <text x="312" y="112" fill="#8be2c0">[ local MCP ]</text>
+      <text x="601" y="112" fill="#e1ecec">[ Otter Work ]</text>
+      <text x="258" y="112" fill="#70919b">--&gt;</text>
+      <text x="527" y="112" fill="#70919b">--&gt;</text>
+    </g>
+    <text x="28" y="150" font-size="13" fill="#9cb1b8">task / reply</text>
+    <path d="M143 146H730" stroke="#30414b" stroke-dasharray="3 7"/>
+    <g font-size="13" font-weight="700">
+      <text x="143" y="150" fill="#76dff1" opacity="0">&gt;&gt;
+        <animate attributeName="x" values="143;704" dur="1.5s" repeatCount="2"/>
+        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.08;.92;1" dur="1.5s" repeatCount="2"/>
+      </text>
+      <text x="704" y="150" fill="#8be2c0" opacity="0">&lt;&lt;
+        <animate attributeName="x" values="704;143" begin=".55s" dur="1.5s" repeatCount="2"/>
+        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.08;.92;1" begin=".55s" dur="1.5s" repeatCount="2"/>
+      </text>
+    </g>
+  </g>
+</svg>

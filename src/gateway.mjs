@@ -1,0 +1,379 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { WebSocket, WebSocketServer } from 'ws';
+import { JOB_TIMEOUT_MS, LEGACY_JOB_TIMEOUT_MS, THREAD_READ_TIMEOUT_MS } from '../extension/chat-contract.js';
+import {
+  assertOtterPromptLength, buildPrompt, fetchThreadSchema, GatewayError, jobPhaseSchema,
+  MAX_ANSWER, MODEL, prepareSubmission, statusInputSchema, threadUrl, VERSION,
+} from './contract.mjs';
+import { createJobStore } from './jobs.mjs';
+
+const LOOPBACK = '127.0.0.1';
+const MAX_BODY = 256 * 1024;
+const errors = {
+  browser_offline: [503, 'The browser worker is offline. Open Chromium with the Otter2API extension enabled.'],
+  browser_busy: [409, 'The browser worker is finishing a previous Otter task.'],
+  browser_disconnected: [502, 'The browser disconnected during the run. Check Otter chat history before retrying.'],
+  otter_timeout: [504, 'The gateway did not capture a completed answer before the deadline. Check the original Otter chat before retrying.'],
+  otter_idle_timeout: [504, 'No visible response progress was detected for three minutes and the final check found no completed answer. Read the existing chat before retrying.'],
+  otter_read_lost: [502, 'The browser lost the page state after submission. Read the existing chat before retrying.'],
+  otter_login: [503, 'Sign in to Otter normally in the browser with the extension enabled.'],
+  otter_interface: [502, 'The Otter Chat composer or send control could not be used.'],
+  otter_work_unavailable: [409, 'Otter Work could not be selected in this browser session. The message was not sent.'],
+  otter_blocked: [502, 'Otter stopped the run or requested an action in its web interface.'],
+  otter_answer: [502, 'A complete Otter answer could not be read from the browser.'],
+  otter_thread_url: [502, 'Otter returned an answer without a usable chat link. Check Otter history before retrying.'],
+  otter_thread_unavailable: [409, 'The saved Otter chat is unavailable or has an unfinished turn. Check the saved chat before retrying.'],
+  otter_thread_empty: [409, 'The saved Otter link opened the new-chat screen. Check access from the signed-in Otter account. Use a new conversation_key only if you intend to start a new chat.'],
+  otter_thread_pending: [409, 'The latest message in this chat has no readable completed answer yet. Try the read again later.'],
+  otter_thread_missing: [404, 'This job has no saved Otter chat link.'],
+  browser_upgrade_required: [503, 'Reload the Otter2API extension to use this operation.'],
+  job_store_unavailable: [503, 'Could not save the Otter chat. Check the gateway log and Otter history.'],
+  client_cancelled: [499, 'The client cancelled the task.'],
+};
+
+function failure(code) {
+  const known = Object.hasOwn(errors, code) ? code : 'otter_answer';
+  const [status, message] = errors[known];
+  return new GatewayError(status, known, message);
+}
+
+function equals(input, expected) {
+  if (typeof input !== 'string') return false;
+  const left = Buffer.from(input);
+  const right = Buffer.from(expected);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function json(res, status, body) {
+  if (res.destroyed) return;
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
+  });
+  res.end(JSON.stringify(body));
+}
+
+async function readBody(req) {
+  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    throw new GatewayError(415, 'invalid_content_type', 'Use application/json.');
+  }
+  if (Number(req.headers['content-length']) > MAX_BODY) {
+    throw new GatewayError(413, 'request_too_large', 'The request body is too large.');
+  }
+
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX_BODY) {
+      req.resume();
+      throw new GatewayError(413, 'request_too_large', 'The request body is too large.');
+    }
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new GatewayError(400, 'invalid_request', 'The request body is not valid JSON.');
+  }
+}
+
+export function createGateway({
+  apiToken, workerToken, workerOrigin, timeoutMs = 105_000, jobTimeoutMs = JOB_TIMEOUT_MS, jobsDir, onJobError = () => {},
+}) {
+  const wsServer = new WebSocketServer({ noServer: true, maxPayload: MAX_BODY, perMessageDeflate: false });
+  let worker = null;
+  let workerSupportsThreads = false;
+  let workerSupportsProgress = false;
+  let workerSupportsWork = false;
+  let job = null;
+  let jobs;
+  let dispatching;
+  let maintenance;
+  let storeFailed = false;
+  let closing = false;
+  let closePromise;
+
+  function reportStoreError() {
+    if (!storeFailed) onJobError();
+    storeFailed = true;
+  }
+
+  function requireStore() {
+    if (!jobs || storeFailed) throw new GatewayError(503, 'job_store_unavailable', 'Background job storage is unavailable. Check the gateway log.');
+    return jobs;
+  }
+
+  async function useStore(action) {
+    const store = requireStore();
+    try { return await action(store); } catch (error) {
+      if (error instanceof GatewayError) throw error;
+      reportStoreError();
+      throw new GatewayError(503, 'job_store_unavailable', 'Background job storage could not complete the operation. Check the gateway log.');
+    }
+  }
+
+  function pump() {
+    if (closing || !jobs || storeFailed || dispatching || job || worker?.readyState !== WebSocket.OPEN) return;
+    let next;
+    try { next = jobs.takeNext(); } catch { reportStoreError(); return; }
+    if (!next) return;
+
+    dispatching = (async () => {
+      let result;
+      try {
+        assertOtterPromptLength(next.prompt);
+        if (next.conversation_key && !workerSupportsThreads) throw failure('browser_upgrade_required');
+        result = await run(next.prompt, new AbortController().signal, {
+          deadlineMs: workerSupportsProgress ? jobTimeoutMs : Math.min(jobTimeoutMs, LEGACY_JOB_TIMEOUT_MS),
+          thread: next.otter_thread_url,
+          onThread: url => jobs.linkThread(next.job_id, url),
+          onProgress: phase => jobs.reportProgress(next.job_id, phase),
+        });
+        if (!result.url) throw failure('otter_thread_url');
+      } catch (error) {
+        const detail = error instanceof GatewayError ? error : failure('otter_answer');
+        jobs.fail(next, { code: detail.code, message: detail.message });
+        return;
+      }
+      jobs.complete(next, { answer: result.content, otter_thread_url: result.url });
+    })().catch(reportStoreError).finally(() => {
+      dispatching = undefined;
+      pump();
+    });
+  }
+
+  function send(socket, payload) {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+  }
+
+  function run(prompt, signal, { deadlineMs = timeoutMs, thread, onThread, onProgress } = {}) {
+    if (signal.aborted) throw failure('client_cancelled');
+    if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
+    if (prompt !== undefined && !workerSupportsWork) throw failure('browser_upgrade_required');
+    if (job) throw failure('browser_busy');
+
+    return new Promise((resolve, reject) => {
+      const id = randomUUID();
+      const owner = worker;
+      const finish = (error, result) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        job = null;
+        if (error) reject(error);
+        else resolve(result);
+        queueMicrotask(pump);
+      };
+      const cancel = code => {
+        send(owner, { type: 'cancel', id });
+        owner.close(1012);
+        finish(failure(code));
+      };
+      const abort = () => cancel('client_cancelled');
+      const timer = setTimeout(() => cancel('otter_timeout'), deadlineMs);
+      function linkThread(url) {
+        if (job.thread) return true;
+        try { onThread?.(url); } catch {
+          reportStoreError();
+          cancel('job_store_unavailable');
+          return false;
+        }
+        job.thread = url;
+        return true;
+      }
+      function reportProgress(phase) {
+        try { onProgress?.(phase); } catch {
+          reportStoreError();
+          cancel('job_store_unavailable');
+        }
+      }
+      job = { id, owner, finish, thread, linkThread, reportProgress };
+      signal.addEventListener('abort', abort, { once: true });
+      send(owner, {
+        ...(prompt === undefined ? { type: 'fetch_thread' } : { type: 'run', mode: 'work', prompt }),
+        id, timeout_ms: deadlineMs, thread_url: thread,
+      });
+    });
+  }
+
+  function attach(socket) {
+    const authenticateBy = setTimeout(() => socket.close(1008), 3_000);
+    socket.on('error', () => socket.terminate());
+    socket.on('close', () => {
+      clearTimeout(authenticateBy);
+      if (worker === socket) worker = null;
+      if (job?.owner === socket) job.finish(failure('browser_disconnected'));
+    });
+    socket.on('message', (data, binary) => {
+      let msg;
+      try {
+        if (binary) throw new Error('binary');
+        msg = JSON.parse(data.toString());
+      } catch {
+        socket.close(1008);
+        return;
+      }
+      if (worker !== socket) {
+        if (worker?.readyState === WebSocket.OPEN || msg?.type !== 'hello' || !equals(msg.token, workerToken)) {
+          socket.close(1008);
+          return;
+        }
+        clearTimeout(authenticateBy);
+        worker = socket;
+        workerSupportsThreads = msg.supports_threads === true;
+        workerSupportsProgress = msg.supports_progress === true;
+        workerSupportsWork = msg.supports_work === true;
+        send(socket, { type: 'ready' });
+        pump();
+        return;
+      }
+      if (msg?.type === 'ping') {
+        send(socket, { type: 'pong' });
+      } else if (job?.owner === socket && msg?.id === job.id) {
+        if (msg.type === 'progress') {
+          const phase = jobPhaseSchema.safeParse(msg.phase);
+          if (phase.success) job.reportProgress(phase.data);
+        }
+        if (msg.type === 'thread' && !job.thread) {
+          const url = threadUrl(msg.thread_url);
+          if (url) job.linkThread(url);
+        }
+        if (msg.type === 'error') job.finish(failure(msg.code));
+        if (msg.type === 'result') {
+          const content = typeof msg.text === 'string' ? msg.text.trim() : '';
+          const url = threadUrl(msg.thread_url);
+          if (!content || content.length > MAX_ANSWER) job.finish(failure('otter_answer'));
+          else if (job.thread && job.thread !== url) job.finish(failure('otter_thread_url'));
+          else if (!url || job.linkThread(url)) job.finish(null, { id: job.id, content, url });
+        }
+      }
+    });
+  }
+
+  function hostMatches(req) {
+    return req.headers.host === `${LOOPBACK}:${req.socket.localPort}`;
+  }
+
+  const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, async (req, res) => {
+    const caller = new AbortController();
+    res.on('close', () => caller.abort());
+    try {
+      if (!hostMatches(req) || req.headers.origin !== undefined) {
+        throw new GatewayError(403, 'forbidden_origin', 'Use the loopback API from a local client.');
+      }
+      if (!equals(req.headers.authorization, `Bearer ${apiToken}`)) {
+        throw new GatewayError(401, 'unauthorized', 'A valid local API key is required.');
+      }
+      if (req.method === 'GET' && req.url === '/health') {
+        return json(res, 200, {
+          status: 'ok', version: VERSION, browser_connected: worker?.readyState === WebSocket.OPEN,
+          browser_work_ready: worker?.readyState === WebSocket.OPEN && workerSupportsWork,
+          busy: Boolean(job), queued_jobs: jobs && !storeFailed ? jobs.queuedCount() : null,
+        });
+      }
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        return json(res, 200, { object: 'list', data: [{ id: MODEL, object: 'model', created: 0, owned_by: 'otter2api' }] });
+      }
+      if (req.method === 'POST' && req.url === '/v1/jobs') {
+        const submission = prepareSubmission(await readBody(req));
+        if (caller.signal.aborted) return;
+        const submitted = await useStore(store => store.submit(submission));
+        json(res, submitted.created ? 202 : 200, submitted.job);
+        pump();
+        return;
+      }
+      if (req.method === 'GET' && (req.url === '/v1/thread' || req.url?.startsWith('/v1/thread?'))) {
+        const url = new URL(req.url, `http://${LOOPBACK}`);
+        const input = fetchThreadSchema.safeParse(Object.fromEntries(url.searchParams));
+        if (!input.success || url.searchParams.size !== 1) {
+          throw new GatewayError(400, 'invalid_request', 'Provide one valid thread_uuid or job_id.');
+        }
+        if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
+        if (!workerSupportsProgress) throw failure('browser_upgrade_required');
+        const { job_id, thread_uuid } = input.data;
+        const thread = thread_uuid
+          ? `https://otter.ai/otter-chat?threadUUID=${thread_uuid.toLowerCase()}`
+          : (await useStore(store => store.status(job_id, 0, caller.signal))).otter_thread_url;
+        if (!thread) throw failure('otter_thread_missing');
+        const result = await run(undefined, caller.signal, { thread, deadlineMs: THREAD_READ_TIMEOUT_MS });
+        return json(res, 200, {
+          scope: 'latest_in_thread', ...(job_id ? { job_id } : {}), otter_thread_url: result.url, answer: result.content,
+        });
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/v1/jobs/')) {
+        const url = new URL(req.url, `http://${LOOPBACK}`);
+        const waitMs = url.searchParams.get('wait_ms');
+        const input = statusInputSchema.safeParse({
+          job_id: url.pathname.slice('/v1/jobs/'.length),
+          wait_ms: waitMs === null ? 0 : /^\d{1,5}$/.test(waitMs) ? Number(waitMs) : NaN,
+        });
+        if (!input.success || url.searchParams.size !== (waitMs === null ? 0 : 1)) {
+          throw new GatewayError(400, 'invalid_request', 'Provide a valid job ID and wait_ms between 0 and 25000.');
+        }
+        const current = await useStore(store => store.status(input.data.job_id, input.data.wait_ms, caller.signal));
+        return json(res, 200, current);
+      }
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        const result = await run(buildPrompt(await readBody(req)), caller.signal);
+        return json(res, 200, {
+          id: `chatcmpl-${result.id}`,
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1_000),
+          model: MODEL,
+          choices: [{ index: 0, message: { role: 'assistant', content: result.content }, finish_reason: 'stop' }],
+          otter_thread_url: result.url,
+        });
+      }
+      throw new GatewayError(404, 'not_found', 'Unknown API endpoint.');
+    } catch (error) {
+      if (error instanceof GatewayError) return json(res, error.status, { error: { code: error.code, message: error.message } });
+      json(res, 500, { error: { code: 'internal_error', message: 'The gateway could not complete the request.' } });
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => socket.destroy());
+    if (req.url !== '/worker' || !hostMatches(req) || req.headers.origin !== workerOrigin) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    wsServer.handleUpgrade(req, socket, head, attach);
+  });
+
+  return {
+    listen: port => new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, LOOPBACK, () => {
+        server.off('error', reject);
+        if (jobsDir) {
+          try {
+            jobs = createJobStore(jobsDir);
+            maintenance = setInterval(() => {
+              if (storeFailed) return;
+              try { jobs.maintain(); } catch { reportStoreError(); }
+            }, 60_000).unref();
+          } catch { reportStoreError(); }
+        }
+        resolve(server.address());
+      });
+    }),
+    close() {
+      if (!closePromise) {
+        closing = true;
+        clearInterval(maintenance);
+        if (job) job.finish(failure('browser_disconnected'));
+        const socketsClosed = new Promise(resolve => {
+          for (const socket of wsServer.clients) socket.terminate();
+          wsServer.close();
+          server.close(resolve);
+          server.closeAllConnections();
+        });
+        closePromise = Promise.all([socketsClosed, dispatching]);
+      }
+      return closePromise;
+    },
+  };
+}

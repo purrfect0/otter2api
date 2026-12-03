@@ -1,0 +1,215 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
+import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
+import {
+  conversationKeySchema, GatewayError, jobIdSchema, jobPhaseSchema, MAX_ANSWER, MAX_PROMPT, threadUrl,
+} from './contract.mjs';
+
+const MAX_PENDING = 16;
+const MAX_STORED = 256;
+const MAX_WAITERS = 64;
+const QUEUED_TTL = 60 * 60_000;
+const TERMINAL_TTL = 7 * 24 * 60 * 60_000;
+const millis = z.number().int().nonnegative().max(8.64e15);
+const hash = value => createHash('sha256').update(value).digest('hex');
+const storedThread = z.string().refine(url => threadUrl(url) === url);
+const storedBase = {
+  version: z.literal(1),
+  job_id: jobIdSchema,
+  created_ms: millis,
+  updated_ms: millis,
+  order: z.number().int().nonnegative(),
+  started_ms: millis.optional(),
+  phase: jobPhaseSchema.optional(),
+  last_progress_ms: millis.optional(),
+  conversation_key: conversationKeySchema.optional(),
+  otter_thread_url: storedThread.optional(),
+  source_urls: z.array(z.string().max(800)).max(8),
+  request_id: z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/).optional(),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+};
+
+const storedRecord = z.discriminatedUnion('status', [
+  z.strictObject({ ...storedBase, status: z.enum(['queued', 'running']), prompt: z.string().min(1).max(MAX_PROMPT) }),
+  z.strictObject({ ...storedBase, status: z.literal('ready_for_review'), result: z.strictObject({
+    answer: z.string().min(1).max(MAX_ANSWER),
+    otter_thread_url: storedThread,
+  }) }),
+  z.strictObject({ ...storedBase, status: z.literal('failed'), error: z.strictObject({ code: z.string().max(80), message: z.string().max(500) }) }),
+]);
+
+const terminal = job => job.status === 'ready_for_review' || job.status === 'failed';
+
+function publicStatus(job) {
+  const url = job.otter_thread_url ?? job.result?.otter_thread_url;
+  return {
+    job_id: job.job_id,
+    status: job.status,
+    source_urls: job.source_urls,
+    created_at: new Date(job.created_ms).toISOString(),
+    updated_at: new Date(job.updated_ms).toISOString(),
+    ...(job.conversation_key ? { conversation_key: job.conversation_key } : {}),
+    ...(job.started_ms !== undefined ? { started_at: new Date(job.started_ms).toISOString() } : {}),
+    ...(job.phase ? { phase: job.phase } : {}),
+    ...(job.last_progress_ms !== undefined ? { last_progress_at: new Date(job.last_progress_ms).toISOString() } : {}),
+    ...(url ? { otter_thread_url: url } : {}),
+    ...(job.result ? { result: job.result } : {}),
+    ...(job.error ? { error: job.error } : {}),
+  };
+}
+
+export function createJobStore(directory, { now = Date.now } = {}) {
+  const records = new Map();
+  const requests = new Map();
+  const completions = new EventEmitter().setMaxListeners(0);
+  let waiters = 0;
+  let sequence = 0;
+
+  const file = id => join(directory, `${id}.json`);
+  const conversations = join(directory, 'conversations', 'work');
+  const conversationFile = key => join(conversations, `${hash(key)}.json`);
+
+  function writeRecord(path, data) {
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify(data), { flag: 'wx', mode: 0o600, flush: true });
+      renameSync(temporary, path);
+    } catch (error) {
+      try { unlinkSync(temporary); } catch { /* An interrupted temporary record is never loaded. */ }
+      throw error;
+    }
+  }
+
+  function savedThread(key) {
+    if (!key) return undefined;
+    try { return storedThread.parse(JSON.parse(readFileSync(conversationFile(key), 'utf8'))); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    }
+  }
+
+  function persist(job) {
+    writeRecord(file(job.job_id), job);
+    records.set(job.job_id, job);
+    if (terminal(job)) completions.emit(job.job_id);
+  }
+
+  function finish(job, outcome) {
+    const { prompt, ...metadata } = get(job.job_id);
+    persist({ ...metadata, ...outcome, updated_ms: now() });
+  }
+
+  function maintain() {
+    const timestamp = now();
+    for (const job of records.values()) {
+      if (job.status === 'queued' && timestamp - job.created_ms >= QUEUED_TTL) {
+        fail(job, { code: 'queue_expired', message: 'Otter did not start this task within one hour.' });
+      } else if (terminal(job) && timestamp - job.updated_ms >= TERMINAL_TTL) {
+        unlinkSync(file(job.job_id));
+        records.delete(job.job_id);
+        if (job.request_id) requests.delete(job.request_id);
+      }
+    }
+  }
+
+  function fail(job, error) {
+    finish(job, { status: 'failed', error });
+  }
+
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  for (const filename of readdirSync(directory)) {
+    if (!filename.endsWith('.json')) continue;
+    const id = filename.slice(0, -5);
+    if (!jobIdSchema.safeParse(id).success) continue;
+    let record;
+    try { record = storedRecord.parse(JSON.parse(readFileSync(file(id), 'utf8'))); } catch {
+      throw new Error(`Invalid job record ${filename}.`);
+    }
+    if (record.job_id !== id || (record.request_id && requests.has(record.request_id))) throw new Error(`Conflicting job record ${filename}.`);
+    sequence = Math.max(sequence, record.order);
+    records.set(id, record);
+    if (record.request_id) requests.set(record.request_id, id);
+  }
+  for (const job of records.values()) {
+    if (job.status === 'running') fail(job, { code: 'outcome_unknown', message: 'The gateway restarted before saving a result. Check Otter history before submitting again.' });
+  }
+  maintain();
+
+  function get(id) {
+    const job = records.get(id);
+    if (!job) throw new GatewayError(404, 'job_not_found', 'The job does not exist or has expired.');
+    return job;
+  }
+
+  return {
+    maintain,
+    queuedCount: () => [...records.values()].filter(job => job.status === 'queued').length,
+    submit(data) {
+      maintain();
+      const fingerprint = hash(data.prompt);
+      const existing = data.request_id && requests.get(data.request_id);
+      if (existing) {
+        const job = get(existing);
+        if (job.fingerprint !== fingerprint || job.conversation_key !== data.conversation_key) {
+          throw new GatewayError(409, 'idempotency_conflict', 'This request_id already belongs to a different submission.');
+        }
+        return { job: publicStatus(job), created: false };
+      }
+      const pending = [...records.values()].filter(job => !terminal(job)).length;
+      if (pending >= MAX_PENDING || records.size >= MAX_STORED) throw new GatewayError(429, 'queue_full', 'The job store is full.');
+      const created = now();
+      const job = { ...data, version: 1, fingerprint, job_id: randomUUID(), status: 'queued', order: ++sequence, created_ms: created, updated_ms: created };
+      persist(job);
+      if (job.request_id) requests.set(job.request_id, job.job_id);
+      return { job: publicStatus(job), created: true };
+    },
+    takeNext() {
+      maintain();
+      const queued = [...records.values()].filter(job => job.status === 'queued');
+      const next = queued.sort((first, second) => first.order - second.order)[0];
+      if (!next) return null;
+      const started = now();
+      const running = { ...next, status: 'running', started_ms: started, updated_ms: started, otter_thread_url: savedThread(next.conversation_key) };
+      persist(running);
+      return running;
+    },
+    linkThread(id, url) {
+      const job = get(id);
+      if (job.status === 'running' && !job.otter_thread_url) {
+        if (job.conversation_key) {
+          mkdirSync(conversations, { recursive: true, mode: 0o700 });
+          writeRecord(conversationFile(job.conversation_key), url);
+        }
+        persist({ ...job, otter_thread_url: url, updated_ms: now() });
+      }
+    },
+    reportProgress(id, phase) {
+      const job = get(id);
+      if (job.status !== 'running') return;
+      const timestamp = now();
+      const updated = { ...job, phase, last_progress_ms: timestamp, updated_ms: timestamp };
+      if (job.phase === phase) records.set(id, updated);
+      else persist(updated);
+    },
+    complete(job, result) {
+      finish(job, { status: 'ready_for_review', result });
+    },
+    fail,
+    async status(id, waitMs, caller) {
+      maintain();
+      const job = get(id);
+      if (waitMs && !terminal(job) && !caller.aborted) {
+        if (waiters >= MAX_WAITERS) throw new GatewayError(429, 'too_many_waiters', 'Too many clients are waiting for job results.');
+        const signal = AbortSignal.any([caller, AbortSignal.timeout(waitMs)]);
+        waiters++;
+        try { await once(completions, id, { signal }); } catch (error) {
+          if (!signal.aborted) throw error;
+        } finally { waiters--; }
+      }
+      return publicStatus(get(id));
+    },
+  };
+}

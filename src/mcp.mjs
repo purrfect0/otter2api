@@ -1,0 +1,79 @@
+import { McpServer } from '@modelcontextprotocol/server';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { fetchThreadSchema, MODEL, statusInputSchema, submitSchema, taskSchema, VERSION } from './contract.mjs';
+import { apiRequest } from './local.mjs';
+
+function errorResult(error) {
+  const message = error.code ? `${error.code}: ${error.message}` : error.message;
+  return { isError: true, content: [{ type: 'text', text: message }] };
+}
+
+function jobResult(job) {
+  return { structuredContent: job, content: [{ type: 'text', text: JSON.stringify(job) }] };
+}
+
+serveStdio(() => {
+  const server = new McpServer({ name: 'otter2api', version: VERSION });
+  server.registerTool('otter_ask', {
+    title: 'Ask Otter AI',
+    description: 'Delegate a task to the signed-in Otter AI Chat and return its answer. The prompt and supplied context are sent to Otter. Pass accessible Google Docs URLs when the task uses documents. Call other MCP tools through your own host and pass their relevant output as context.',
+    inputSchema: taskSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async ({ prompt, google_docs, drive_files, context }, ctx) => {
+    try {
+      const completion = await apiRequest('/v1/chat/completions', {
+        model: MODEL,
+        messages: [{ role: 'user', content: prompt }],
+        google_docs,
+        drive_files,
+        context,
+      }, ctx.mcpReq.signal);
+      const answer = completion.choices[0].message.content;
+      const url = completion.otter_thread_url;
+      return { content: [{ type: 'text', text: url ? `${answer}\n\nOtter chat: ${url}` : answer }] };
+    } catch (error) {
+      return errorResult(error);
+    }
+  });
+
+  server.registerTool('otter_submit', {
+    title: 'Submit an Otter task',
+    description: 'Queue a task in Otter2API and return its job ID. Use a stable conversation_key in agent:project format for all turns in a shared project chat. Omit that key for an isolated chat. Supply accessible source links. Use a different request_id for each logical task and reuse it only to retry that exact submission. Follow that job with otter_status. A background job can run for up to ten minutes, with a three-minute inactivity limit and a final check.',
+    inputSchema: submitSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async (submission, ctx) => {
+    try {
+      return jobResult(await apiRequest('/v1/jobs', submission, ctx.mcpReq.signal));
+    } catch (error) {
+      return errorResult(error);
+    }
+  });
+
+  server.registerTool('otter_status', {
+    title: 'Check an Otter task',
+    description: 'Return job state, observed phase, last_progress_at, and result when available. While queued or running, keep checking the same job_id. Use wait_ms up to 25000 per call. After timeout, call otter_fetch_thread to inspect the latest answer in the associated chat before submitting again.',
+    inputSchema: statusInputSchema,
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  }, async ({ job_id, wait_ms }, ctx) => {
+    try {
+      const query = wait_ms === undefined ? undefined : { wait_ms };
+      return jobResult(await apiRequest(`/v1/jobs/${job_id}`, undefined, ctx.mcpReq.signal, query));
+    } catch (error) {
+      return errorResult(error);
+    }
+  });
+  server.registerTool('otter_fetch_thread', {
+    title: 'Read an existing Otter chat',
+    description: 'Read the latest completed answer in an existing Otter chat using either its thread_uuid or a job_id with a saved chat link. This sends no message. In a shared chat check that the latest answer belongs to the intended turn.',
+    inputSchema: fetchThreadSchema,
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  }, async ({ job_id, thread_uuid }, ctx) => {
+    try {
+      const query = job_id ? { job_id } : { thread_uuid };
+      return jobResult(await apiRequest('/v1/thread', undefined, ctx.mcpReq.signal, query));
+    } catch (error) {
+      return errorResult(error);
+    }
+  });
+  return server;
+});

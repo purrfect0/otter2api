@@ -1,0 +1,21 @@
+{
+  "name": "otter2api",
+  "version": "0.4.1",
+  "description": "A local MCP and HTTP bridge for Otter Work",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.1"
+  },
+  "scripts": {
+    "setup": "node src/setup.mjs",
+    "start": "node src/server.mjs",
+    "test": "node --test",
+    "ask": "node src/ask.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "ws": "8.23.0",
+    "zod": "4.6.7"
+  }
+}
