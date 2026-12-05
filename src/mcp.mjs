@@ -64,7 +64,7 @@ serveStdio(() => {
   });
   server.registerTool('otter_fetch_thread', {
     title: 'Read an existing Otter chat',
-    description: 'Read a completed answer in an existing Otter chat using either its thread_uuid (latest turn) or a job_id (matches that job’s exact turn when available, or refuses if the job was never submitted). This sends no message.',
+    description: 'Read a completed answer in an existing Otter chat. Pass only thread_uuid (latest turn) or job_id (matches that job’s exact turn when available, or refuses with otter_not_submitted if never sent) — never pass scope as an input parameter (scope is returned in the response). Runs concurrently without blocking on active generation jobs.',
     inputSchema: fetchThreadSchema,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   }, async ({ job_id, thread_uuid }, ctx) => {

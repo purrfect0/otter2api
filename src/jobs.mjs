@@ -137,7 +137,8 @@ export function createJobStore(directory, { now = Date.now } = {}) {
 
   function fail(job, error) {
     const current = get(job.job_id);
-    const submitted = current.submitted === undefined && NOT_SUBMITTED_CODES.has(error.code)
+    const preSubmitPhase = current.phase === undefined || current.phase === 'opening_chat';
+    const submitted = current.submitted === undefined && (NOT_SUBMITTED_CODES.has(error.code) || preSubmitPhase)
       ? { submitted: false }
       : {};
     finish(current, { ...submitted, status: 'failed', error });

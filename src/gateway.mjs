@@ -87,13 +87,16 @@ async function readBody(req) {
 }
 
 export function createGateway({
-  apiToken, workerToken, workerOrigin, timeoutMs = 105_000, jobTimeoutMs = JOB_TIMEOUT_MS, jobsDir, onJobError = () => {},
+  apiToken, workerToken, workerOrigin, timeoutMs = 105_000, jobTimeoutMs = JOB_TIMEOUT_MS, ackTimeoutMs = 20_000, jobsDir, onJobError = () => {},
 }) {
+  const MAX_CONCURRENT_READS = 8;
   const wsServer = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
+  const pendingReads = new Map();
   let worker = null;
   let workerSupportsThreads = false;
   let workerSupportsProgress = false;
   let workerSupportsWork = false;
+  let workerSupportsConcurrentReads = false;
   let workerMaxTimeoutMs = LEGACY_JOB_TIMEOUT_MS;
   let job = null;
   let jobs;
@@ -134,6 +137,7 @@ export function createGateway({
         assertOtterPromptLength(next.prompt);
         if (next.conversation_key && !workerSupportsThreads) throw failure('browser_upgrade_required');
         result = await run(next.prompt, new AbortController().signal, {
+          jobId: next.job_id,
           deadlineMs: Math.min(jobTimeoutMs, workerMaxTimeoutMs),
           thread: next.otter_thread_url,
           onThread: url => jobs.linkThread(next.job_id, url),
@@ -159,18 +163,25 @@ export function createGateway({
   }
 
   function run(prompt, signal, {
-    deadlineMs = timeoutMs, thread, queryMessageUuid, promptSha256, onThread, onProgress, onSubmitted,
+    jobId, deadlineMs = timeoutMs, thread, queryMessageUuid, promptSha256, onThread, onProgress, onSubmitted,
   } = {}) {
     if (signal.aborted) throw failure('client_cancelled');
     if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
     if (prompt !== undefined && !workerSupportsWork) throw failure('browser_upgrade_required');
-    if (job) throw failure('browser_busy');
+    if (job) {
+      const busyFor = Math.max(0, Math.round((Date.now() - job.startedMs) / 1000));
+      const queued = jobs && !storeFailed ? jobs.queuedCount() : 0;
+      const [, baseMessage] = errors.browser_busy;
+      throw new GatewayError(409, 'browser_busy',
+        `${baseMessage} (active_job_id=${job.jobId ?? job.id}, phase=${job.phase ?? 'starting'}, busy_for=${busyFor}s, queued_jobs=${queued})`);
+    }
 
     return new Promise((resolve, reject) => {
       const id = randomUUID();
       const owner = worker;
       const finish = (error, result) => {
         clearTimeout(timer);
+        if (job?.ackTimer) clearTimeout(job.ackTimer);
         signal.removeEventListener('abort', abort);
         job = null;
         if (error) reject(error);
@@ -184,6 +195,9 @@ export function createGateway({
       };
       const abort = () => cancel('client_cancelled');
       const timer = setTimeout(() => cancel('otter_timeout'), deadlineMs);
+      const ackTimer = prompt !== undefined && workerSupportsProgress && ackTimeoutMs > 0
+        ? setTimeout(() => cancel('browser_disconnected'), Math.min(deadlineMs, ackTimeoutMs))
+        : null;
       function linkThread(url) {
         if (job.thread) return true;
         try { onThread?.(url); } catch {
@@ -195,6 +209,7 @@ export function createGateway({
         return true;
       }
       function reportProgress(phase) {
+        if (job) job.phase = phase;
         try { onProgress?.(phase); } catch {
           reportStoreError();
           cancel('job_store_unavailable');
@@ -206,7 +221,7 @@ export function createGateway({
           cancel('job_store_unavailable');
         }
       }
-      job = { id, owner, finish, thread, linkThread, reportProgress, markSubmitted };
+      job = { id, jobId, owner, finish, thread, startedMs: Date.now(), phase: 'starting', ackTimer, linkThread, reportProgress, markSubmitted };
       signal.addEventListener('abort', abort, { once: true });
       send(owner, {
         ...(prompt === undefined
@@ -223,13 +238,61 @@ export function createGateway({
     });
   }
 
+  function runRead(signal, { deadlineMs = THREAD_READ_TIMEOUT_MS, thread, queryMessageUuid, promptSha256 } = {}) {
+    if (signal.aborted) throw failure('client_cancelled');
+    if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
+    if (!workerSupportsProgress) throw failure('browser_upgrade_required');
+    if (pendingReads.size >= MAX_CONCURRENT_READS) throw failure('browser_busy');
+
+    return new Promise((resolve, reject) => {
+      const id = randomUUID();
+      const owner = worker;
+      let settled = false;
+      const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        pendingReads.delete(id);
+        if (error) reject(error);
+        else resolve(result);
+      };
+      const cancel = code => {
+        send(owner, { type: 'cancel', id });
+        finish(failure(code));
+      };
+      const abort = () => cancel('client_cancelled');
+      const timer = setTimeout(() => cancel('otter_timeout'), deadlineMs);
+      pendingReads.set(id, { id, owner, finish });
+      signal.addEventListener('abort', abort, { once: true });
+      send(owner, {
+        type: 'fetch_thread',
+        id,
+        timeout_ms: deadlineMs,
+        thread_url: thread,
+        ...(queryMessageUuid ? { query_message_uuid: queryMessageUuid } : {}),
+        ...(promptSha256 ? { prompt_sha256: promptSha256 } : {}),
+      });
+    });
+  }
+
   function attach(socket) {
     const authenticateBy = setTimeout(() => socket.close(1008), 3_000);
     socket.on('error', () => socket.terminate());
     socket.on('close', () => {
       clearTimeout(authenticateBy);
-      if (worker === socket) worker = null;
+      if (worker === socket) {
+        worker = null;
+        workerSupportsThreads = false;
+        workerSupportsProgress = false;
+        workerSupportsWork = false;
+        workerSupportsConcurrentReads = false;
+        workerMaxTimeoutMs = LEGACY_JOB_TIMEOUT_MS;
+      }
       if (job?.owner === socket) job.finish(failure('browser_disconnected'));
+      for (const read of [...pendingReads.values()]) {
+        if (read.owner === socket) read.finish(failure('browser_disconnected'));
+      }
     });
     socket.on('message', (data, binary) => {
       let msg;
@@ -250,6 +313,7 @@ export function createGateway({
         workerSupportsThreads = msg.supports_threads === true;
         workerSupportsProgress = msg.supports_progress === true;
         workerSupportsWork = msg.supports_work === true;
+        workerSupportsConcurrentReads = msg.supports_concurrent_reads === true;
         workerMaxTimeoutMs = Number.isInteger(msg.max_timeout_ms) && msg.max_timeout_ms >= LEGACY_JOB_TIMEOUT_MS
           ? Math.min(msg.max_timeout_ms, JOB_TIMEOUT_MS)
           : (workerSupportsProgress ? 600_000 : LEGACY_JOB_TIMEOUT_MS);
@@ -260,6 +324,10 @@ export function createGateway({
       if (msg?.type === 'ping') {
         send(socket, { type: 'pong' });
       } else if (job?.owner === socket && msg?.id === job.id) {
+        if (job.ackTimer) {
+          clearTimeout(job.ackTimer);
+          job.ackTimer = null;
+        }
         if (msg.type === 'progress') {
           const phase = jobPhaseSchema.safeParse(msg.phase);
           if (phase.success) job.reportProgress(phase.data);
@@ -281,6 +349,19 @@ export function createGateway({
           if (!content || content.length > MAX_ANSWER) job.finish(failure('otter_answer'));
           else if (job.thread && job.thread !== url) job.finish(failure('otter_thread_url'));
           else if (!url || job.linkThread(url)) job.finish(null, { id: job.id, content, url, queryUuid, matchedTurn });
+        }
+      } else {
+        const pendingRead = typeof msg?.id === 'string' ? pendingReads.get(msg.id) : null;
+        if (pendingRead && pendingRead.owner === socket) {
+          if (msg.type === 'error') pendingRead.finish(failure(msg.code));
+          if (msg.type === 'result') {
+            const content = typeof msg.text === 'string' ? msg.text.trim() : '';
+            const url = threadUrl(msg.thread_url);
+            const matchedTurn = msg.matched_turn === true;
+            if (!content || content.length > MAX_ANSWER) pendingRead.finish(failure('otter_answer'));
+            else if (!url) pendingRead.finish(failure('otter_thread_url'));
+            else pendingRead.finish(null, { id: pendingRead.id, content, url, matchedTurn });
+          }
         }
       }
     });
@@ -340,7 +421,8 @@ export function createGateway({
           promptSha256 = meta.fingerprint;
         }
         if (!thread) throw failure('otter_thread_missing');
-        const result = await run(undefined, caller.signal, {
+        const readThread = workerSupportsConcurrentReads ? runRead : (sig, opts) => run(undefined, sig, opts);
+        const result = await readThread(caller.signal, {
           thread,
           queryMessageUuid,
           promptSha256,
@@ -415,6 +497,7 @@ export function createGateway({
         closing = true;
         clearInterval(maintenance);
         if (job) job.finish(failure('browser_disconnected'));
+        for (const read of [...pendingReads.values()]) read.finish(failure('browser_disconnected'));
         const socketsClosed = new Promise(resolve => {
           for (const socket of wsServer.clients) socket.terminate();
           wsServer.close();

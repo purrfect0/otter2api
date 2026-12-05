@@ -32,7 +32,12 @@
       void pending.then(async res => {
         try {
           const data = await res.clone().json();
-          const uuid = data?.message?.uuid ?? data?.uuid;
+          const uuid = data?.message?.uuid ??
+            data?.query_message_uuid ??
+            data?.chat_message?.uuid ??
+            data?.chat_message_uuid ??
+            data?.user_message?.uuid ??
+            data?.data?.message?.uuid;
           if (typeof uuid === 'string' && UUID.test(uuid)) {
             document.documentElement?.setAttribute('data-otter2api-query-uuid', uuid.toLowerCase());
           }

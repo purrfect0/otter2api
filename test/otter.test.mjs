@@ -181,11 +181,19 @@ test('a saved link showing the empty-chat welcome cannot be used to read or send
   assert.equal((await run('Follow up')).code, 'otter_thread_empty');
 });
 
-test('main-effort.js always injects reasoning_effort max and records query UUID', async () => {
+test('main-effort.js always injects reasoning_effort max and extracts UUID variants', async () => {
   const effortScript = readFileSync(new URL('../extension/main-effort.js', import.meta.url), 'utf8');
   const sent = [];
   const attrs = new Map();
-  const qUuid = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE';
+  const qUuid1 = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE';
+  const qUuid2 = '11111111-2222-4333-8444-555555555555';
+  const qUuid3 = '66666666-7777-4888-8999-AAAAAAAAAAAA';
+  const payloads = [
+    { message: { uuid: qUuid1 } },
+    { query_message_uuid: qUuid2 },
+    { chat_message: { uuid: qUuid3 } },
+  ];
+  let idx = 0;
   const documentElement = {
     getAttribute: name => attrs.get(name) ?? null,
     setAttribute: (name, value) => attrs.set(name, value),
@@ -196,19 +204,21 @@ test('main-effort.js always injects reasoning_effort max and records query UUID'
     location,
     fetch: async (_, init) => {
       sent.push(JSON.parse(init.body));
-      const payload = { message: { uuid: qUuid } };
+      const payload = payloads[idx++];
       return { clone: () => ({ json: async () => payload }) };
     },
   };
   const context = createContext({ window, URL, document: { documentElement } });
   runInContext(effortScript, context);
-  await window.fetch('https://otter.ai/forward/api/v1/chat/session/s1/message', {
-    method: 'POST',
-    body: JSON.stringify({ text: 'Hello', mode: 'work', reasoning_effort: 'low' }),
-  });
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.deepEqual(sent, [{ text: 'Hello', mode: 'work', reasoning_effort: 'max' }]);
-  assert.equal(attrs.get('data-otter2api-query-uuid'), qUuid.toLowerCase());
+  for (const expectedUuid of [qUuid1, qUuid2, qUuid3]) {
+    await window.fetch('https://otter.ai/forward/api/v1/chat/session/s1/message', {
+      method: 'POST',
+      body: JSON.stringify({ text: 'Hello', mode: 'work', reasoning_effort: 'low' }),
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(attrs.get('data-otter2api-query-uuid'), expectedUuid.toLowerCase());
+  }
+  assert.deepEqual(sent, Array(3).fill({ text: 'Hello', mode: 'work', reasoning_effort: 'max' }));
 });
 
 test('DOM responseText strips Thinking prefix and joins multi-block prose', async () => {
@@ -302,4 +312,72 @@ test('fetch_thread uses list_chat_message_history for exact turn matching, error
   ];
   const generating = await runRead({ queryMessageUuid: q3 }, 100);
   assert.equal(generating.code, 'otter_thread_generating');
+});
+
+test('baselineQueryIds binds an active turn in a shared chat before Edit message renders in DOM', async () => {
+  const thread = 'https://otter.ai/otter-chat?threadUUID=fb271fd5-01ad-4af7-b685-323508540969';
+  const oldQ = '11111111-1111-4111-8111-111111111111';
+  const newQ = '22222222-2222-4222-8222-222222222222';
+  const visible = { getClientRects: () => [1] };
+  const button = label => ({ ...visible, getAttribute: field => field === 'aria-label' ? label : null });
+  const edit = button('Edit message');
+  const retry = button('Retry response generation');
+  class TextArea {
+    get value() { return this.text ?? ''; }
+    set value(value) { this.text = value; }
+    getClientRects = visible.getClientRects;
+    focus() {}
+    dispatchEvent() {}
+  }
+  const editor = new TextArea();
+  let submitted = false;
+  const send = {
+    ...button('Send message'),
+    click: () => { submitted = true; },
+  };
+  const main = {
+    querySelector: selector => (selector?.includes('chat-reconnecting') ? null : editor),
+    querySelectorAll: selector => selector.startsWith('h1') ? [] : [send, edit, retry],
+  };
+  let now = 10_000;
+  const context = createContext({
+    thread,
+    location: new URL(thread),
+    URL,
+    Date: { now: () => now },
+    Event,
+    setTimeout: callback => { callback(); },
+    document: { readyState: 'complete', querySelector: () => main },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    HTMLTextAreaElement: TextArea,
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({
+        messages_history: {
+          messages: submitted
+            ? [
+                { type: 'bot_query', uuid: oldQ, text: 'Same prompt', created_at: 10 },
+                { type: 'bot_response', uuid: 'r1', query_message_uuid: oldQ, finished: true, text: 'Old answer', created_at: 11 },
+                { type: 'bot_query', uuid: newQ, text: 'Same prompt', created_at: 20 },
+                { type: 'bot_response', uuid: 'r2', query_message_uuid: newQ, finished: false, text: '', created_at: 21, step_blocks: [{ type: 'step', title: 'Reading' }] },
+              ]
+            : [
+                { type: 'bot_query', uuid: oldQ, text: 'Same prompt', created_at: 10 },
+                { type: 'bot_response', uuid: 'r1', query_message_uuid: oldQ, finished: true, text: 'Old answer', created_at: 11 },
+              ],
+        },
+      }),
+    }),
+  });
+  const start = await runInContext(`(${runInOtter.toString()})('Same prompt', 30000, thread, 'run-baseline')`, context);
+  assert.equal(start.submitted, true);
+  now += 4000;
+  const firstRead = runInContext(`(${readOtterRun.toString()})('run-baseline')`, context);
+  assert.equal(firstRead.text, undefined);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  now += 4000;
+  const boundRead = runInContext(`(${readOtterRun.toString()})('run-baseline')`, context);
+  assert.equal(boundRead.query_message_uuid, newQ);
+  assert.equal(boundRead.phase, 'generating');
+  assert.equal(boundRead.streaming, true);
 });

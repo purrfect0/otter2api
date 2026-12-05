@@ -59,7 +59,10 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
     },
   };
   globalThis.chrome = platform;
+  let fetchHandler = async () => ({ ok: false, status: 500 });
+  const fetchMock = t.mock.method(globalThis, 'fetch', (...args) => fetchHandler(...args));
   t.after(() => {
+    fetchMock.mock.restore();
     globalThis.WebSocket = originalSocket;
     delete globalThis.chrome;
   });
@@ -69,6 +72,7 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
   assert.equal(outbound[0].supports_threads, true);
   assert.equal(outbound[0].supports_progress, true);
   assert.equal(outbound[0].supports_work, true);
+  assert.equal(outbound[0].supports_concurrent_reads, true);
   socket.receive({ type: 'ready' });
   socket.receive({ type: 'run', id: 'legacy', prompt: 'Old gateway.', timeout_ms: 285_000 });
   assert.deepEqual(outbound.pop(), { type: 'error', id: 'legacy', code: 'browser_upgrade_required' });
@@ -88,15 +92,76 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
     { type: 'thread', id: 'first', thread_url: url },
   ]);
 
+  const qUuid = '11111111-2222-4333-8444-555555555555';
+  const waitReply = async (id, fn) => {
+    const start = outbound.length;
+    fn();
+    for (let i = 0; i < 40; i++) {
+      const found = outbound.slice(start).find(item => item.id === id && (item.type === 'result' || item.type === 'error'));
+      if (found) return found;
+      await setImmediate();
+    }
+    assert.fail(`Timed out waiting for reply ${id}`);
+  };
+  const tabsBeforeConcurrent = opened.length;
+  fetchHandler = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      messages_history: {
+        messages: [
+          { type: 'bot_query', uuid: qUuid, text: 'Concurrent prompt', created_at: 10 },
+          { type: 'bot_response', uuid: 'r1', query_message_uuid: qUuid, finished: true, is_error: false, text: 'Direct SW answer', created_at: 11 },
+        ],
+      },
+    }),
+  });
+  const directReply = await waitReply('concurrent-ok', () => socket.receive({
+    type: 'fetch_thread', id: 'concurrent-ok', timeout_ms: 45_000, thread_url: url, query_message_uuid: qUuid,
+  }));
+  assert.deepEqual(directReply, {
+    type: 'result', id: 'concurrent-ok', text: 'Direct SW answer', thread_url: url, matched_turn: true, query_message_uuid: qUuid,
+  });
+  assert.equal(opened.length, tabsBeforeConcurrent, 'concurrent fetch_thread opens no browser tabs');
+
+  fetchHandler = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      messages_history: {
+        messages: [
+          { type: 'bot_query', uuid: qUuid, text: 'Streaming', created_at: 10 },
+          { type: 'bot_response', uuid: 'r1', query_message_uuid: qUuid, finished: false, is_error: false, text: '', created_at: 11 },
+        ],
+      },
+    }),
+  });
+  assert.equal((await waitReply('concurrent-gen', () => socket.receive({
+    type: 'fetch_thread', id: 'concurrent-gen', timeout_ms: 45_000, thread_url: url, query_message_uuid: qUuid,
+  }))).code, 'otter_thread_generating');
+  assert.equal((await waitReply('concurrent-missing', () => socket.receive({
+    type: 'fetch_thread', id: 'concurrent-missing', timeout_ms: 45_000, thread_url: url, query_message_uuid: '22222222-2222-4333-8444-555555555555',
+  }))).code, 'otter_not_submitted');
+  fetchHandler = async () => ({ ok: false, status: 401 });
+  assert.equal((await waitReply('concurrent-401', () => socket.receive({
+    type: 'fetch_thread', id: 'concurrent-401', timeout_ms: 45_000, thread_url: url, query_message_uuid: qUuid,
+  }))).code, 'otter_login');
+  fetchHandler = async () => ({ ok: false, status: 403 });
+  assert.equal((await waitReply('concurrent-403', () => socket.receive({
+    type: 'fetch_thread', id: 'concurrent-403', timeout_ms: 45_000, thread_url: url, query_message_uuid: qUuid,
+  }))).code, 'otter_thread_unavailable');
+  assert.equal(opened.length, tabsBeforeConcurrent);
+  fetchHandler = async () => ({ ok: false, status: 500 });
+
   socket.receive({ type: 'cancel', id: 'first' });
   await setImmediate();
-  assert.deepEqual(removed, []);
+  assert.deepEqual(removed, active ? [1] : []);
   socket.receive({ type: 'run', mode: 'work', id: 'second', prompt: 'Review a different file.', timeout_ms: 285_000 });
   await setImmediate();
   assert.equal(injections, 3);
   socket.receive({ type: 'cancel', id: 'second' });
   await setImmediate();
-  assert.deepEqual(removed, [2]);
+  assert.deepEqual(removed, active ? [1, 2] : [2]);
 
   socket.receive({ type: 'run', mode: 'work', id: 'third', prompt: 'Follow up.', timeout_ms: 285_000, thread_url: url });
   await setImmediate();
@@ -105,29 +170,27 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
   assert.equal(opened[2].url, url);
   assert.equal(argumentsByRun[3]?.[2], url, 'begin inspecting the committed chat even while the tab reports loading');
   assert.equal(injectionOptions[3], true);
-  assert.deepEqual(removed, [2]);
+  assert.deepEqual(removed, active ? [1, 2, 3] : [2]);
 
-  const qUuid = '11111111-2222-4333-8444-555555555555';
   const promptHash = 'a'.repeat(64);
-  socket.receive({
+  const tabFallback = await waitReply('read-existing', () => socket.receive({
     type: 'fetch_thread',
     id: 'read-existing',
     timeout_ms: 45_000,
     thread_url: url,
     query_message_uuid: qUuid,
     prompt_sha256: promptHash,
-  });
-  await setImmediate();
+  }));
   assert.deepEqual(argumentsByRun[4]?.[4], { queryMessageUuid: qUuid, promptSha256: promptHash });
-  assert.deepEqual(outbound.at(-1), {
+  assert.deepEqual(tabFallback, {
     type: 'result', id: 'read-existing', text: 'Recovered answer', thread_url: url,
   });
-  assert.deepEqual(removed, [2, 4]);
+  assert.deepEqual(removed, active ? [1, 2, 3, 4] : [2, 4]);
 
   socket.receive({ type: 'run', mode: 'work', id: 'empty-redirect', prompt: 'Follow up.', timeout_ms: 285_000, thread_url: url });
   await setImmediate();
   assert.deepEqual(outbound.at(-1), { type: 'error', id: 'empty-redirect', code: 'otter_thread_empty' });
   assert.equal(injections, 5, 'do not inject the prompt into an empty redirect destination');
-  assert.deepEqual(removed, [2, 4, 5]);
+  assert.deepEqual(removed, active ? [1, 2, 3, 4, 5] : [2, 4, 5]);
   assert.deepEqual(opened.map(tab => tab.active), Array(5).fill(active));
 });

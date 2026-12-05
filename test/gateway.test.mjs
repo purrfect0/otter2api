@@ -464,3 +464,65 @@ test('rejects reasoning_effort input, loads legacy effort records, blocks unsubm
   const cappedCmd = JSON.parse((await cappedRun)[0]);
   assert.equal(cappedCmd.timeout_ms, 600_000);
 });
+
+test('concurrent fetch_thread runs alongside active jobs, browser_busy includes context, and zombie worker ack timeout marks submitted false', async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-concurrent-ack-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const gateway = await start(t, { jobsDir, ackTimeoutMs: 60 });
+  const worker = gateway.connect();
+  await once(worker, 'open');
+  const ready = once(worker, 'message');
+  worker.send(JSON.stringify({
+    type: 'hello',
+    token: workerToken,
+    supports_threads: true,
+    supports_progress: true,
+    supports_work: true,
+    supports_concurrent_reads: true,
+    max_timeout_ms: 900_000,
+  }));
+  assert.equal(JSON.parse((await ready)[0]).type, 'ready');
+
+  const url = 'https://otter.ai/otter-chat?threadUUID=fb271fd5-01ad-4af7-b685-323508540969';
+  const activeRunWait = once(worker, 'message');
+  const activeJob = await (await gateway.submit({ prompt: 'Long active task' })).json();
+  const activeCmd = JSON.parse((await activeRunWait)[0]);
+  worker.send(JSON.stringify({ type: 'progress', id: activeCmd.id, phase: 'generating' }));
+  await gateway.status(activeJob.job_id);
+
+  // Enrich browser_busy error message while active job holds run slot
+  const queuedJob = await (await gateway.submit({ prompt: 'Queued second task' })).json();
+  assert.equal(queuedJob.status, 'queued');
+  const syncBlocked = await gateway.complete();
+  assert.equal(syncBlocked.status, 409);
+  const busyBody = await syncBlocked.json();
+  assert.equal(busyBody.error.code, 'browser_busy');
+  assert.match(busyBody.error.message, new RegExp(`active_job_id=${activeJob.job_id}`));
+  assert.match(busyBody.error.message, /phase=generating/);
+  assert.match(busyBody.error.message, /queued_jobs=1/);
+
+  // Concurrent fetch_thread succeeds while activeCmd is running
+  const incomingRead = new Promise(resolve => worker.on('message', payload => {
+    const parsed = JSON.parse(payload);
+    if (parsed.type === 'fetch_thread') resolve(parsed);
+  }));
+  const readPromise = fetch(`${gateway.base}/v1/thread?thread_uuid=fb271fd5-01ad-4af7-b685-323508540969`, { headers: gateway.headers });
+  const readCmd = await incomingRead;
+  worker.send(JSON.stringify({ type: 'result', id: readCmd.id, text: 'Concurrent answer.', thread_url: url }));
+  const readRes = await readPromise;
+  assert.equal(readRes.status, 200);
+  const readBody = await readRes.json();
+  assert.equal(readBody.scope, 'latest_in_thread');
+  assert.equal(readBody.answer, 'Concurrent answer.');
+
+  // Finish active job, then let queued job hit ackTimeoutMs against silent zombie worker
+  const ackedZombieDispatch = once(worker, 'message');
+  worker.send(JSON.stringify({ type: 'result', id: activeCmd.id, text: 'Done.', thread_url: url }));
+  await gateway.status(activeJob.job_id, 1000);
+  await ackedZombieDispatch;
+
+  const failedZombie = await gateway.status(queuedJob.job_id, 1000);
+  assert.equal(failedZombie.status, 'failed');
+  assert.equal(failedZombie.error.code, 'browser_disconnected');
+  assert.equal(failedZombie.submitted, false);
+});

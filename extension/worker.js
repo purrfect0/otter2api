@@ -4,9 +4,72 @@ import { readOtterRun, runInOtter } from './otter.js';
 import * as pairing from './pairing.js';
 
 const CHAT = 'https://otter.ai/otter-chat';
+const activeReads = new Map();
 let connection;
 let activeJob;
 let retry;
+
+async function sha256Hex(value) {
+  if (typeof value !== 'string' || !globalThis.crypto?.subtle) return null;
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function resolveHistoryResult(messages, requestedThread, queryMessageUuid, promptSha256) {
+  if (messages.length === 0) return { ok: false, code: 'otter_thread_empty' };
+  const sorted = [...messages].sort((a, b) => (Number(a?.created_at) || 0) - (Number(b?.created_at) || 0));
+  const queries = sorted.filter(m => m?.type === 'bot_query' || m?.type === 'service_query');
+  const responses = sorted.filter(m => m?.type === 'bot_response');
+
+  if (queryMessageUuid || promptSha256) {
+    let targetQuery = queryMessageUuid
+      ? queries.findLast(q => q?.uuid?.toLowerCase() === queryMessageUuid.toLowerCase())
+      : null;
+    if (!targetQuery && promptSha256) {
+      for (let i = queries.length - 1; i >= 0; i--) {
+        const raw = queries[i]?.text ?? '';
+        if (await sha256Hex(raw) === promptSha256 || await sha256Hex(raw.trim()) === promptSha256) {
+          targetQuery = queries[i];
+          break;
+        }
+      }
+    }
+    const targetUuid = targetQuery?.uuid ?? queryMessageUuid;
+    const match = targetUuid
+      ? responses.findLast(r => (r?.query_message_uuid ?? r?.chat_message_uuid)?.toLowerCase() === targetUuid.toLowerCase())
+      : null;
+    if (!targetQuery && !match) return { ok: false, code: 'otter_not_submitted' };
+    if (!match) return { ok: false, code: 'otter_thread_pending' };
+    if (match.step_blocks?.some(block => block?.type === 'pending_interaction')) return { ok: false, code: 'otter_blocked' };
+    if (!match.finished) return { ok: false, code: 'otter_thread_generating' };
+    if (match.is_error) return { ok: false, code: 'otter_remote_error' };
+    const answer = match.text?.trim();
+    if (!answer) return { ok: false, code: 'otter_thread_pending' };
+    return {
+      ok: true,
+      text: answer,
+      thread_url: requestedThread,
+      matched_turn: true,
+      ...(validUuid(targetUuid) ? { query_message_uuid: targetUuid.toLowerCase() } : {}),
+    };
+  }
+
+  const lastQuery = queries.at(-1);
+  const lastResponse = responses.at(-1);
+  const paired = !lastQuery || !lastResponse
+    ? lastResponse
+    : ((lastResponse.query_message_uuid ?? lastResponse.chat_message_uuid) === lastQuery.uuid ||
+        (lastResponse.created_at ?? 0) >= (lastQuery.created_at ?? 0))
+      ? lastResponse
+      : null;
+  if (paired?.step_blocks?.some(block => block?.type === 'pending_interaction')) return { ok: false, code: 'otter_blocked' };
+  if (paired && !paired.finished) return { ok: false, code: 'otter_thread_generating' };
+  if (lastQuery && !paired) return { ok: false, code: 'otter_thread_pending' };
+  if (paired?.is_error) return { ok: false, code: 'otter_remote_error' };
+  const answer = paired?.finished && paired.text?.trim();
+  if (!answer) return { ok: false, code: 'otter_thread_pending' };
+  return { ok: true, text: answer, thread_url: requestedThread };
+}
 
 function badge(connected) {
   chrome.action.setBadgeText({ text: connected ? 'ON' : 'OFF' }).catch(() => {});
@@ -161,13 +224,89 @@ async function execute(socket, message) {
       'otter_unavailable',
       'otter_remote_error',
     ].includes(reply?.code);
-    if (readOnly || !job.thread || closeFailure || (!job.cancelled && reply?.type === 'result')) {
+    if (pairing.activateTabs === true || readOnly || !job.thread || closeFailure || (!job.cancelled && reply?.type === 'result')) {
       await removeTab(job.tabId);
     }
     activeJob = undefined;
     if (connection !== socket) connect();
   }
   if (!job.cancelled) send(socket, reply);
+}
+
+async function handleFetchThread(socket, message) {
+  const { id, timeout_ms, thread_url, query_message_uuid: queryMessageUuid, prompt_sha256: promptSha256 } = message;
+  if (typeof id !== 'string' || !Number.isInteger(timeout_ms) || timeout_ms < 1) return;
+  if (timeout_ms > JOB_TIMEOUT_MS) {
+    send(socket, { type: 'error', id, code: 'browser_upgrade_required' });
+    return;
+  }
+  const requestedThread = threadUrl(thread_url);
+  if (!requestedThread || requestedThread !== thread_url) {
+    send(socket, { type: 'error', id, code: 'otter_thread_unavailable' });
+    return;
+  }
+  if (typeof fetch !== 'function') {
+    await execute(socket, message);
+    return;
+  }
+
+  const threadUuid = new URL(requestedThread).searchParams.get('threadUUID');
+  const controller = new AbortController();
+  const timeoutSignal = globalThis.AbortSignal?.timeout ? globalThis.AbortSignal.timeout(timeout_ms) : null;
+  const signal = timeoutSignal && globalThis.AbortSignal?.any
+    ? AbortSignal.any([controller.signal, timeoutSignal])
+    : (timeoutSignal ?? controller.signal);
+  activeReads.set(id, controller);
+  let fallback = false;
+  try {
+    const url = `https://otter.ai/forward/api/v1/list_chat_message_history?thread_scope=user_session&page_size=50&thread_uuid=${encodeURIComponent(threadUuid)}`;
+    const res = await fetch(url, { credentials: 'include', signal });
+    if (controller.signal.aborted) return;
+    if (res.status === 401) {
+      send(socket, { type: 'error', id, code: 'otter_login' });
+      return;
+    }
+    if (res.status === 404) {
+      send(socket, { type: 'error', id, code: 'otter_thread_empty' });
+      return;
+    }
+    if (!res.ok) {
+      fallback = true;
+    } else {
+      const data = await res.json().catch(() => null);
+      const messages = data?.messages_history?.messages;
+      if (!Array.isArray(messages)) {
+        fallback = true;
+      } else {
+        const outcome = await resolveHistoryResult(messages, requestedThread, queryMessageUuid, promptSha256);
+        if (controller.signal.aborted) return;
+        send(socket, outcome.ok
+          ? {
+              type: 'result',
+              id,
+              text: outcome.text,
+              thread_url: outcome.thread_url,
+              ...(outcome.matched_turn ? { matched_turn: true } : {}),
+              ...(outcome.query_message_uuid ? { query_message_uuid: outcome.query_message_uuid } : {}),
+            }
+          : { type: 'error', id, code: outcome.code });
+        return;
+      }
+    }
+  } catch {
+    if (controller.signal.aborted) return;
+    fallback = true;
+  } finally {
+    activeReads.delete(id);
+  }
+
+  if (fallback) {
+    if (!activeJob) {
+      await execute(socket, message);
+    } else {
+      send(socket, { type: 'error', id, code: 'otter_thread_unavailable' });
+    }
+  }
 }
 
 function connect() {
@@ -187,6 +326,7 @@ function connect() {
       supports_threads: true,
       supports_progress: true,
       supports_work: true,
+      supports_concurrent_reads: true,
     });
     heartbeat = setInterval(() => {
       if (Date.now() - lastResponse > 35_000) socket.close();
@@ -201,14 +341,20 @@ function connect() {
       paired = true;
       badge(true);
     }
-    if (paired && (message?.type === 'run' || message?.type === 'fetch_thread')) void execute(socket, message);
-    if (paired && message?.type === 'cancel' && activeJob?.id === message.id) cancel(activeJob);
+    if (paired && message?.type === 'run') void execute(socket, message);
+    if (paired && message?.type === 'fetch_thread') void handleFetchThread(socket, message);
+    if (paired && message?.type === 'cancel') {
+      if (activeJob?.id === message.id) cancel(activeJob);
+      activeReads.get(message.id)?.abort();
+    }
   };
   socket.onerror = () => socket.close();
   socket.onclose = () => {
     clearInterval(heartbeat);
     if (connection !== socket) return;
     if (activeJob) cancel(activeJob);
+    for (const controller of activeReads.values()) controller.abort();
+    activeReads.clear();
     connection = undefined;
     badge(false);
     retry = setTimeout(connect, 2_000);

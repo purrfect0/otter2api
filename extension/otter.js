@@ -29,11 +29,13 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
   }
 
-  async function fetchHistory(threadUuid) {
+  async function fetchHistory(threadUuid, timeoutMs = 0) {
     if (!threadUuid || typeof fetch !== 'function') return null;
     try {
-      const res = await fetch(`/forward/api/v1/list_chat_message_history?thread_scope=user_session&page_size=30&thread_uuid=${encodeURIComponent(threadUuid)}`, {
+      const signal = timeoutMs > 0 && globalThis.AbortSignal?.timeout ? globalThis.AbortSignal.timeout(timeoutMs) : undefined;
+      const res = await fetch(`/forward/api/v1/list_chat_message_history?thread_scope=user_session&page_size=50&thread_uuid=${encodeURIComponent(threadUuid)}`, {
         credentials: 'include',
+        ...(signal ? { signal } : {}),
       });
       if (!res.ok) return null;
       const data = await res.json();
@@ -250,6 +252,21 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
   if (!inWorkMode()) return { code: 'otter_work_unavailable' };
   const oldReplies = new Set(buttons(root(), 'Retry response generation'));
   const previousTurns = thread ? buttons(root(), 'Edit message').length : 0;
+  let baselineQueryIds = null;
+  if (thread && expectedThread && typeof fetch === 'function') {
+    try {
+      const baselineMessages = await fetchHistory(expectedThread, 2_500);
+      if (Array.isArray(baselineMessages)) {
+        baselineQueryIds = new Set(
+          baselineMessages
+            .filter(m => (m?.type === 'bot_query' || m?.type === 'service_query') && uuidPattern.test(m?.uuid ?? ''))
+            .map(m => m.uuid.toLowerCase()),
+        );
+      }
+    } catch {
+      baselineQueryIds = null;
+    }
+  }
   document.documentElement?.removeAttribute?.('data-otter2api-query-uuid');
   submit.click();
 
@@ -281,7 +298,23 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
       if (uuidPattern.test(docUuid ?? '')) {
         serverState.queryUuid = docUuid.toLowerCase();
         serverState.fromHook = true;
-      } else if (!serverState.queryUuid) {
+      } else if (!serverState.fromHook && baselineQueryIds) {
+        const freshQuery = queries.findLast(q => uuidPattern.test(q?.uuid ?? '') && !baselineQueryIds.has(q.uuid.toLowerCase()));
+        if (freshQuery) {
+          serverState.queryUuid = freshQuery.uuid.toLowerCase();
+          serverState.fromHook = true;
+        } else {
+          const freshUnfinished = responses.findLast(r => {
+            const linked = (r?.query_message_uuid ?? r?.chat_message_uuid ?? '').toLowerCase();
+            return !r?.finished && uuidPattern.test(linked) && !baselineQueryIds.has(linked);
+          });
+          if (freshUnfinished) {
+            serverState.queryUuid = (freshUnfinished.query_message_uuid ?? freshUnfinished.chat_message_uuid).toLowerCase();
+            serverState.fromHook = true;
+          }
+        }
+      }
+      if (!serverState.queryUuid) {
         const sawDomNewTurn = !thread || (area && buttons(area, 'Edit message').length > previousTurns);
         if (sawDomNewTurn) {
           const matched = queries.findLast(q => (q.text ?? '').trim() === prompt.trim());

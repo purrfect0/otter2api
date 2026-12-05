@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Otter2API",
   "description": "Sends local Otter2API tasks to Otter Work and reads their replies.",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "minimum_chrome_version": "120",
   "background": {
     "service_worker": "worker.js",

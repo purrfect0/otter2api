@@ -7,7 +7,7 @@ export const MAX_PROMPT = 18_000;
 const OTTER_MESSAGE_LIMIT = 10_000;
 export const MAX_ANSWER = 200_000;
 export const MODEL = 'otter';
-export const VERSION = '0.4.1';
+export const VERSION = '0.4.2';
 export const MAX_STATUS_WAIT_MS = 25_000;
 
 export class GatewayError extends Error {
