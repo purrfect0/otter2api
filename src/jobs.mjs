@@ -4,7 +4,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFile
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
-  conversationKeySchema, GatewayError, jobIdSchema, jobPhaseSchema, MAX_ANSWER, MAX_PROMPT, threadUrl,
+  conversationKeySchema, GatewayError, jobIdSchema, jobPhaseSchema, MAX_ANSWER, MAX_PROMPT, threadUrl, validUuid,
 } from './contract.mjs';
 
 const MAX_PENDING = 16;
@@ -12,9 +12,23 @@ const MAX_STORED = 256;
 const MAX_WAITERS = 64;
 const QUEUED_TTL = 60 * 60_000;
 const TERMINAL_TTL = 7 * 24 * 60 * 60_000;
+const NOT_SUBMITTED_CODES = new Set([
+  'otter_unavailable',
+  'otter_login',
+  'otter_interface',
+  'otter_work_unavailable',
+  'otter_thread_empty',
+  'otter_thread_unavailable',
+  'otter_thread_busy',
+  'browser_offline',
+  'browser_upgrade_required',
+  'otter_prompt_too_long',
+]);
 const millis = z.number().int().nonnegative().max(8.64e15);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const storedThread = z.string().refine(url => threadUrl(url) === url);
+const uuidString = z.string().refine(value => validUuid(value));
+const legacyEffort = z.enum(['low', 'max']);
 const storedBase = {
   version: z.literal(1),
   job_id: jobIdSchema,
@@ -24,10 +38,13 @@ const storedBase = {
   started_ms: millis.optional(),
   phase: jobPhaseSchema.optional(),
   last_progress_ms: millis.optional(),
+  submitted: z.boolean().optional(),
+  query_message_uuid: uuidString.optional(),
   conversation_key: conversationKeySchema.optional(),
   otter_thread_url: storedThread.optional(),
   source_urls: z.array(z.string().max(800)).max(8),
   request_id: z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/).optional(),
+  reasoning_effort: legacyEffort.optional(),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
 };
 
@@ -36,6 +53,7 @@ const storedRecord = z.discriminatedUnion('status', [
   z.strictObject({ ...storedBase, status: z.literal('ready_for_review'), result: z.strictObject({
     answer: z.string().min(1).max(MAX_ANSWER),
     otter_thread_url: storedThread,
+    client_reasoning_effort: legacyEffort.optional(),
   }) }),
   z.strictObject({ ...storedBase, status: z.literal('failed'), error: z.strictObject({ code: z.string().max(80), message: z.string().max(500) }) }),
 ]);
@@ -51,6 +69,8 @@ function publicStatus(job) {
     created_at: new Date(job.created_ms).toISOString(),
     updated_at: new Date(job.updated_ms).toISOString(),
     ...(job.conversation_key ? { conversation_key: job.conversation_key } : {}),
+    ...(job.submitted !== undefined ? { submitted: job.submitted } : {}),
+    ...(job.query_message_uuid ? { query_message_uuid: job.query_message_uuid } : {}),
     ...(job.started_ms !== undefined ? { started_at: new Date(job.started_ms).toISOString() } : {}),
     ...(job.phase ? { phase: job.phase } : {}),
     ...(job.last_progress_ms !== undefined ? { last_progress_at: new Date(job.last_progress_ms).toISOString() } : {}),
@@ -116,7 +136,11 @@ export function createJobStore(directory, { now = Date.now } = {}) {
   }
 
   function fail(job, error) {
-    finish(job, { status: 'failed', error });
+    const current = get(job.job_id);
+    const submitted = current.submitted === undefined && NOT_SUBMITTED_CODES.has(error.code)
+      ? { submitted: false }
+      : {};
+    finish(current, { ...submitted, status: 'failed', error });
   }
 
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -186,6 +210,18 @@ export function createJobStore(directory, { now = Date.now } = {}) {
         persist({ ...job, otter_thread_url: url, updated_ms: now() });
       }
     },
+    markSubmitted(id, queryUuid) {
+      const job = get(id);
+      if (job.status !== 'running') return;
+      const cleanUuid = validUuid(queryUuid) ? queryUuid.toLowerCase() : undefined;
+      if (job.submitted === true && (!cleanUuid || job.query_message_uuid === cleanUuid)) return;
+      persist({
+        ...job,
+        submitted: true,
+        ...(cleanUuid && !job.query_message_uuid ? { query_message_uuid: cleanUuid } : {}),
+        updated_ms: now(),
+      });
+    },
     reportProgress(id, phase) {
       const job = get(id);
       if (job.status !== 'running') return;
@@ -195,9 +231,24 @@ export function createJobStore(directory, { now = Date.now } = {}) {
       else persist(updated);
     },
     complete(job, result) {
-      finish(job, { status: 'ready_for_review', result });
+      const current = get(job.job_id);
+      finish(current, {
+        ...(current.submitted === undefined ? { submitted: true } : {}),
+        status: 'ready_for_review',
+        result,
+      });
     },
     fail,
+    lookupForThreadRead(id) {
+      maintain();
+      const job = get(id);
+      return {
+        otter_thread_url: job.otter_thread_url ?? job.result?.otter_thread_url,
+        submitted: job.submitted,
+        query_message_uuid: job.query_message_uuid,
+        fingerprint: job.fingerprint,
+      };
+    },
     async status(id, waitMs, caller) {
       maintain();
       const job = get(id);

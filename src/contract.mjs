@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { JOB_PHASES } from '../extension/chat-contract.js';
 
-export { threadUrl } from '../extension/chat-contract.js';
+export { threadUrl, validUuid } from '../extension/chat-contract.js';
 
 export const MAX_PROMPT = 18_000;
 const OTTER_MESSAGE_LIMIT = 10_000;
-export const MAX_ANSWER = 60_000;
+export const MAX_ANSWER = 200_000;
 export const MODEL = 'otter';
 export const VERSION = '0.4.1';
 export const MAX_STATUS_WAIT_MS = 25_000;

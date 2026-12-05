@@ -1,5 +1,5 @@
 export async function monitorResponse({
-  deadline, idleMs = 180_000, finalMs = 20_000, pollMs = 1_500,
+  deadline, idleMs = 180_000, streamingIdleMs = Math.max(idleMs, 420_000), finalMs = 20_000, pollMs = 1_500,
   read, report, cancelled = () => false,
   now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
@@ -18,7 +18,8 @@ export async function monitorResponse({
     const nearDeadline = time >= deadline - finalMs;
     if (changed && finalUntil !== undefined) finalUntil = nearDeadline ? deadline : undefined;
 
-    if (nearDeadline || time - lastProgress >= idleMs) {
+    const activeIdleMs = snapshot.streaming ? streamingIdleMs : idleMs;
+    if (nearDeadline || time - lastProgress >= activeIdleMs) {
       if (finalUntil === undefined) {
         finalUntil = Math.min(deadline, time + finalMs);
         report('final_check');

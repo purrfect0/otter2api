@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runtime, settingsSchema } from './local.mjs';
 
 const sourceDirectory = new URL('../extension/', import.meta.url);
-const scripts = ['worker.js', 'otter.js', 'chat-contract.js', 'browser-run.js'];
+const scripts = ['worker.js', 'otter.js', 'main-effort.js', 'chat-contract.js', 'browser-run.js'];
 
 function toDirUrl(dir) {
   if (dir instanceof URL) {
@@ -62,6 +62,18 @@ export async function prepareExtension({ headless = false, runtimeDir = runtime 
 
   const settings = await readOrCreateSettings(baseRuntime);
   const manifest = JSON.parse(await readFile(new URL('manifest.json', sourceDirectory), 'utf8'));
+  const baseVersion = String(manifest.version);
+  let nextBuild = 1;
+  try {
+    const existingManifest = JSON.parse(await readFile(new URL('manifest.json', buildDirectory), 'utf8'));
+    const buildPattern = new RegExp(`^${baseVersion.replace(/\./g, '\\.')}\\.(\\d+)$`);
+    const matched = buildPattern.exec(String(existingManifest?.version ?? ''));
+    if (matched) nextBuild = Math.min(65_535, Number(matched[1]) + 1);
+  } catch {
+    // fresh install starts at .1
+  }
+  manifest.version_name = baseVersion;
+  manifest.version = `${baseVersion}.${nextBuild}`;
   manifest.key = settings.extensionKey;
   const workerEndpoint = `ws://127.0.0.1:${settings.port}/worker`;
   const pairingModule = [

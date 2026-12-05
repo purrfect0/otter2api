@@ -29,6 +29,7 @@ const ALLOWED_FILES = new Set([
   'docs/bridge.svg',
   'extension/browser-run.js',
   'extension/chat-contract.js',
+  'extension/main-effort.js',
   'extension/manifest.json',
   'extension/otter.js',
   'extension/worker.js',
@@ -120,7 +121,8 @@ test('public release allowlist excludes runtime secrets, personal links, and loc
 
   const manifest = JSON.parse(await readFile(join(root, 'extension', 'manifest.json'), 'utf8'));
   assert.equal(Object.hasOwn(manifest, 'key'), false);
-  assert.equal(Object.hasOwn(manifest, 'content_scripts'), false);
+  assert.deepEqual(manifest.content_scripts?.[0]?.js, ['main-effort.js']);
+  assert.equal(manifest.content_scripts?.[0]?.world, 'MAIN');
 
   const forbidden = [
     new RegExp('C:' + '[\\\\/]' + 'Users' + '[\\\\/]' + 'User', 'i'),

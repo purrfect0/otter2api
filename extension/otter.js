@@ -1,21 +1,47 @@
 // Chrome serializes this function for the isolated world. All helpers stay inside it.
-export async function runInOtter(prompt, deadline, thread = null, runId) {
+export async function runInOtter(prompt, deadline, thread = null, runId, options = null) {
   const controls = 'button,[role="button"],[role="switch"]';
   const bodySelector = '[class~="prose"],[class*="markdown-content"],[data-testid*="message-content"]';
+  const uuidPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
   const visible = element => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden';
   const nameOf = element => (element.getAttribute('aria-label') || element.getAttribute('title') || element.textContent).trim();
   const root = () => document.querySelector('#main-content, main, [role="main"]');
-  const buttons = (node, label) => node ? [...node.querySelectorAll(controls)].filter(element => nameOf(element) === label && visible(element)) : [];
+  const buttons = (node, label) => node?.querySelectorAll
+    ? [...node.querySelectorAll(controls)].filter(element => nameOf(element) === label && visible(element))
+    : [];
   const button = (node, label) => buttons(node, label).at(-1);
   const enabled = element => element && !element.disabled && element.getAttribute('aria-disabled') !== 'true';
   const composer = () => root()?.querySelector('[role="combobox"][contenteditable="true"], textarea[role="combobox"], [contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]');
   const delay = () => new Promise(resolve => setTimeout(resolve, 240));
+  const cleanThinking = text => text.trim().replace(/^Thinking(?:\.{3}|…)?(?:\s*\n+|$)/, '').trim();
 
   async function until(check, end) {
     while (Date.now() < end) {
-      const value = check();
+      const value = await check();
       if (value) return value;
       await delay();
+    }
+  }
+
+  async function sha256Hex(value) {
+    if (typeof value !== 'string' || !globalThis.crypto?.subtle) return null;
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function fetchHistory(threadUuid) {
+    if (!threadUuid || typeof fetch !== 'function') return null;
+    try {
+      const res = await fetch(`/forward/api/v1/list_chat_message_history?thread_scope=user_session&page_size=30&thread_uuid=${encodeURIComponent(threadUuid)}`, {
+        credentials: 'include',
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const raw = data?.messages_history?.messages;
+      if (!Array.isArray(raw)) return null;
+      return [...raw].sort((a, b) => (Number(a?.created_at) || 0) - (Number(b?.created_at) || 0));
+    } catch {
+      return null;
     }
   }
 
@@ -38,19 +64,25 @@ export async function runInOtter(prompt, deadline, thread = null, runId) {
     for (let node = retry.parentElement, depth = 0; node && node !== root() && depth < 12; node = node.parentElement, depth++) {
       if (buttons(node, 'Retry response generation').length > 1 || button(node, 'Edit message') || node.contains(composer())) break;
       if (!button(node, 'Copy response')) continue;
-      const rendered = [...node.querySelectorAll(bodySelector)].filter(visible).map(item => item.innerText.trim()).find(Boolean);
+      const blocks = [...node.querySelectorAll(bodySelector)].filter(element =>
+        visible(element) && !element.closest?.('[data-testid*="thinking"]') && !button(element, 'Show thinking'));
+      const topBlocks = blocks.filter((element, _, all) => !all.some(other => other !== element && other.contains?.(element)));
+      const rendered = topBlocks
+        .map(item => cleanThinking(item.innerText ?? ''))
+        .filter(Boolean)
+        .join('\n\n');
       if (rendered) return rendered;
 
       const parts = [];
       function collect(element) {
-        if (!visible(element) || element.matches(`${controls},svg,[role="tooltip"],details,[aria-hidden="true"]`)) return;
+        if (!visible(element) || element.matches?.(`${controls},svg,[role="tooltip"],details,[aria-hidden="true"],[data-testid*="thinking"]`)) return;
         if (button(element, 'Show thinking')) {
           if (element.childElementCount < 2) return;
           for (const child of element.children) collect(child);
-        } else if (element.querySelector(controls)) {
+        } else if (element.querySelector?.(controls)) {
           for (const child of element.children) collect(child);
         } else {
-          const value = element.innerText?.trim();
+          const value = cleanThinking(element.innerText ?? '');
           if (value) parts.push(value);
         }
       }
@@ -87,17 +119,93 @@ export async function runInOtter(prompt, deadline, thread = null, runId) {
 
   if (prompt === null) {
     const readBy = Math.min(deadline, Date.now() + 25_000);
-    return (await until(() => {
+    let lastFetch = 0;
+    let lastPendingCode = null;
+    const result = await until(async () => {
       if (!atExpectedChat()) return savedChatFailure('otter_thread_unavailable');
       const area = root();
-      if (button(area, 'Stop streaming')) return null;
+      const domStreaming = Boolean(button(area, 'Stop streaming'));
+      if (typeof fetch === 'function' && expectedThread && Date.now() - lastFetch >= 1_500) {
+        lastFetch = Date.now();
+        const messages = await fetchHistory(expectedThread);
+        if (Array.isArray(messages)) {
+          if (messages.length === 0 && showsEmptyChat()) return { code: 'otter_thread_empty' };
+          const queries = messages.filter(m => m?.type === 'bot_query' || m?.type === 'service_query');
+          const responses = messages.filter(m => m?.type === 'bot_response');
+          if (options?.queryMessageUuid || options?.promptSha256) {
+            let targetQuery = options.queryMessageUuid
+              ? queries.findLast(q => q.uuid?.toLowerCase() === options.queryMessageUuid.toLowerCase())
+              : null;
+            if (!targetQuery && options.promptSha256) {
+              for (let i = queries.length - 1; i >= 0; i--) {
+                const raw = queries[i].text ?? '';
+                if (await sha256Hex(raw) === options.promptSha256 || await sha256Hex(raw.trim()) === options.promptSha256) {
+                  targetQuery = queries[i];
+                  break;
+                }
+              }
+            }
+            const targetUuid = targetQuery?.uuid ?? options.queryMessageUuid;
+            const match = targetUuid
+              ? responses.findLast(r => (r.query_message_uuid ?? r.chat_message_uuid)?.toLowerCase() === targetUuid.toLowerCase())
+              : null;
+            if (!targetQuery && !match) {
+              if (messages.length > 0) return { code: 'otter_not_submitted' };
+            } else if (match) {
+              if (match.step_blocks?.some(block => block?.type === 'pending_interaction')) return { code: 'otter_blocked' };
+              if (!match.finished) {
+                lastPendingCode = 'otter_thread_generating';
+                return null;
+              }
+              if (match.is_error) return { code: 'otter_remote_error' };
+              const answer = match.text?.trim();
+              if (answer) {
+                return {
+                  text: answer,
+                  thread_url: location.href,
+                  matched_turn: true,
+                  ...(targetUuid ? { query_message_uuid: targetUuid } : {}),
+                };
+              }
+            } else {
+              lastPendingCode = domStreaming ? 'otter_thread_generating' : 'otter_thread_pending';
+              return null;
+            }
+          } else {
+            const lastQuery = queries.at(-1);
+            const lastResponse = responses.at(-1);
+            const paired = !lastQuery || !lastResponse
+              ? lastResponse
+              : ((lastResponse.query_message_uuid ?? lastResponse.chat_message_uuid) === lastQuery.uuid ||
+                  (lastResponse.created_at ?? 0) >= (lastQuery.created_at ?? 0))
+                ? lastResponse
+                : null;
+            if (paired?.step_blocks?.some(block => block?.type === 'pending_interaction')) return { code: 'otter_blocked' };
+            if (domStreaming || (paired && !paired.finished) || (lastQuery && !paired)) {
+              lastPendingCode = domStreaming || (paired && !paired.finished) ? 'otter_thread_generating' : 'otter_thread_pending';
+              return null;
+            }
+            if (paired?.is_error) return { code: 'otter_remote_error' };
+            const answer = paired?.finished && paired.text?.trim();
+            if (answer) return { text: answer, thread_url: location.href };
+          }
+        }
+      }
+      if (domStreaming) {
+        lastPendingCode = 'otter_thread_generating';
+        return null;
+      }
       const lastTurn = button(area, 'Edit message');
       const retry = button(area, 'Retry response generation');
       // DOCUMENT_POSITION_FOLLOWING is 4. An older answer cannot satisfy an unfinished last turn.
       if (!lastTurn || !retry || !(lastTurn.compareDocumentPosition(retry) & 4)) return null;
       const text = responseText(retry);
       return text && { text, thread_url: location.href };
-    }, readBy)) ?? savedChatFailure('otter_thread_pending');
+    }, readBy);
+    if (result) return result;
+    return lastPendingCode === 'otter_thread_generating'
+      ? { code: 'otter_thread_generating' }
+      : savedChatFailure(lastPendingCode ?? 'otter_thread_pending');
   }
 
   const idleThread = () => !thread || (atExpectedChat() && !button(root(), 'Stop streaming') &&
@@ -108,7 +216,10 @@ export async function runInOtter(prompt, deadline, thread = null, runId) {
     const editor = composer();
     return editor && visible(editor) && idleThread() && editor;
   }, prepareBy);
-  if (!initial) return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface' };
+  if (!initial) {
+    if (thread && atExpectedChat() && button(root(), 'Stop streaming')) return { code: 'otter_thread_busy' };
+    return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface' };
+  }
 
   const selected = toggle => toggle?.getAttribute('aria-checked') === 'true' || toggle?.getAttribute('aria-pressed') === 'true';
   const inWorkMode = () => {
@@ -139,31 +250,135 @@ export async function runInOtter(prompt, deadline, thread = null, runId) {
   if (!inWorkMode()) return { code: 'otter_work_unavailable' };
   const oldReplies = new Set(buttons(root(), 'Retry response generation'));
   const previousTurns = thread ? buttons(root(), 'Edit message').length : 0;
+  document.documentElement?.removeAttribute?.('data-otter2api-query-uuid');
   submit.click();
+
+  const serverState = {
+    queryUuid: null,
+    fromHook: false,
+    active: false,
+    stepSig: '',
+    terminal: null,
+    lastPoll: 0,
+    inFlight: false,
+    finishWaits: 0,
+  };
+
+  async function pollServer(force = false) {
+    if (typeof fetch !== 'function' || serverState.inFlight || serverState.terminal) return;
+    const currentThread = new URL(location.href).searchParams.get('threadUUID');
+    if (!currentThread) return;
+    if (!force && Date.now() - serverState.lastPoll < 3_500) return;
+    serverState.inFlight = true;
+    serverState.lastPoll = Date.now();
+    try {
+      const messages = await fetchHistory(currentThread);
+      if (!Array.isArray(messages)) return;
+      const queries = messages.filter(m => m?.type === 'bot_query' || m?.type === 'service_query');
+      const responses = messages.filter(m => m?.type === 'bot_response');
+      const docUuid = document.documentElement?.getAttribute?.('data-otter2api-query-uuid');
+      const area = root();
+      if (uuidPattern.test(docUuid ?? '')) {
+        serverState.queryUuid = docUuid.toLowerCase();
+        serverState.fromHook = true;
+      } else if (!serverState.queryUuid) {
+        const sawDomNewTurn = !thread || (area && buttons(area, 'Edit message').length > previousTurns);
+        if (sawDomNewTurn) {
+          const matched = queries.findLast(q => (q.text ?? '').trim() === prompt.trim());
+          if (matched?.uuid && uuidPattern.test(matched.uuid)) {
+            serverState.queryUuid = matched.uuid.toLowerCase();
+          }
+        }
+      }
+      const targetUuid = serverState.queryUuid;
+      const response = targetUuid
+        ? responses.findLast(r => (r.query_message_uuid ?? r.chat_message_uuid)?.toLowerCase() === targetUuid)
+        : (!thread ? responses.at(-1) : null);
+      if (!response) return;
+      const canFinish = serverState.fromHook || !thread || serverState.active ||
+        (area && buttons(area, 'Retry response generation').length > oldReplies.size);
+      if (!canFinish && response.finished) return;
+      if (response.step_blocks?.some(block => block?.type === 'pending_interaction')) {
+        serverState.terminal = { code: 'otter_blocked' };
+      } else if (response.finished && response.is_error) {
+        serverState.terminal = { code: 'otter_remote_error' };
+      } else if (response.finished && response.text?.trim()) {
+        serverState.terminal = {
+          text: response.text.trim(),
+          thread_url: location.href,
+          ...(targetUuid ? { query_message_uuid: targetUuid } : {}),
+        };
+      } else {
+        serverState.active = !response.finished;
+        serverState.stepSig = `${response.last_modified_at ?? ''}:${(response.step_blocks ?? []).length}:${(response.text ?? '').length}`;
+      }
+    } finally {
+      serverState.inFlight = false;
+    }
+  }
 
   let previousSample;
   let revision = 0;
   globalThis.otter2apiRun = { id: runId, read() {
+    const docUuid = document.documentElement?.getAttribute?.('data-otter2api-query-uuid');
+    if (uuidPattern.test(docUuid ?? '') && (!serverState.queryUuid || !serverState.fromHook)) {
+      serverState.queryUuid = docUuid.toLowerCase();
+      serverState.fromHook = true;
+    }
+    if (serverState.terminal) return serverState.terminal;
+
     const area = root();
     if (!area || (thread && !atExpectedChat())) return { code: 'otter_thread_unavailable' };
     if (button(area, 'Allow') && area.innerText.includes('Permission needed')) return { code: 'otter_blocked' };
+    const reconnecting = Boolean(area.querySelector?.('[data-testid="chat-reconnecting-banner"]'));
     const replies = buttons(area, 'Retry response generation');
     const streaming = Boolean(button(area, 'Stop streaming'));
     const newTurn = !thread || (replies.length > oldReplies.size && buttons(area, 'Edit message').length > previousTurns);
     const retry = newTurn && (thread ? replies.at(-1) : replies.findLast(item => !oldReplies.has(item)));
+
     if (retry && !streaming) {
+      if (typeof fetch === 'function' && serverState.finishWaits < 2) {
+        serverState.finishWaits++;
+        void pollServer(true);
+        return {
+          phase: 'reading_response',
+          revision,
+          streaming: !reconnecting,
+          ...(serverState.queryUuid ? { query_message_uuid: serverState.queryUuid } : {}),
+          thread_url: location.href,
+        };
+      }
       const text = responseText(retry);
-      if (text) return { text, thread_url: location.href };
+      if (text) {
+        return {
+          text,
+          thread_url: location.href,
+          ...(serverState.queryUuid ? { query_message_uuid: serverState.queryUuid } : {}),
+        };
+      }
     }
-    const phase = streaming ? 'generating' : retry ? 'reading_response' : 'waiting_for_response';
-    const sample = streaming ? (area.innerText ?? '').slice(-4096) : phase;
+
+    if (typeof fetch === 'function') void pollServer(false);
+    const active = Boolean(streaming || serverState.active);
+    const phase = streaming ? 'generating' : retry ? 'reading_response' : serverState.active ? 'generating' : 'waiting_for_response';
+    const sample = active ? `${(area.innerText ?? '').slice(-4096)}|${serverState.stepSig}` : phase;
     if (sample !== previousSample) {
       revision++;
       previousSample = sample;
     }
-    return { phase, revision, thread_url: location.href };
+    return {
+      phase,
+      revision,
+      streaming: active && !reconnecting,
+      ...(serverState.queryUuid ? { query_message_uuid: serverState.queryUuid } : {}),
+      thread_url: location.href,
+    };
   } };
-  return { submitted: true };
+  const initialDocUuid = document.documentElement?.getAttribute?.('data-otter2api-query-uuid');
+  return {
+    submitted: true,
+    ...(uuidPattern.test(initialDocUuid ?? '') ? { query_message_uuid: initialDocUuid.toLowerCase() } : {}),
+  };
 }
 
 export function readOtterRun(id) {

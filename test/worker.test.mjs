@@ -65,12 +65,15 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
   });
   await import(pathToFileURL(join(directory, 'worker.js')).href);
   socket.onopen();
+  assert.equal(outbound[0].max_timeout_ms, 900_000);
   assert.equal(outbound[0].supports_threads, true);
   assert.equal(outbound[0].supports_progress, true);
   assert.equal(outbound[0].supports_work, true);
   socket.receive({ type: 'ready' });
   socket.receive({ type: 'run', id: 'legacy', prompt: 'Old gateway.', timeout_ms: 285_000 });
   assert.deepEqual(outbound.pop(), { type: 'error', id: 'legacy', code: 'browser_upgrade_required' });
+  socket.receive({ type: 'run', mode: 'work', id: 'too-long', prompt: 'Future gateway.', timeout_ms: 950_000 });
+  assert.deepEqual(outbound.pop(), { type: 'error', id: 'too-long', code: 'browser_upgrade_required' });
   assert.equal(opened.length, 0);
   socket.receive({ type: 'run', mode: 'work', id: 'first', prompt: 'Review this.', timeout_ms: 285_000 });
   await setImmediate();
@@ -81,6 +84,7 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
   assert.deepEqual(outbound.slice(1), [
     { type: 'progress', id: 'first', phase: 'opening_chat' },
     { type: 'progress', id: 'first', phase: 'preparing_message' },
+    { type: 'submitted', id: 'first' },
     { type: 'thread', id: 'first', thread_url: url },
   ]);
 
@@ -103,8 +107,18 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
   assert.equal(injectionOptions[3], true);
   assert.deepEqual(removed, [2]);
 
-  socket.receive({ type: 'fetch_thread', id: 'read-existing', timeout_ms: 45_000, thread_url: url });
+  const qUuid = '11111111-2222-4333-8444-555555555555';
+  const promptHash = 'a'.repeat(64);
+  socket.receive({
+    type: 'fetch_thread',
+    id: 'read-existing',
+    timeout_ms: 45_000,
+    thread_url: url,
+    query_message_uuid: qUuid,
+    prompt_sha256: promptHash,
+  });
   await setImmediate();
+  assert.deepEqual(argumentsByRun[4]?.[4], { queryMessageUuid: qUuid, promptSha256: promptHash });
   assert.deepEqual(outbound.at(-1), {
     type: 'result', id: 'read-existing', text: 'Recovered answer', thread_url: url,
   });

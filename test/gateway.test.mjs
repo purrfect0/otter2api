@@ -48,7 +48,14 @@ async function connectWorker(gateway, supportsThreads = false, supportsProgress 
   const worker = gateway.connect();
   await once(worker, 'open');
   const response = once(worker, 'message');
-  worker.send(JSON.stringify({ type: 'hello', token: workerToken, supports_threads: supportsThreads, supports_progress: supportsProgress, supports_work: supportsWork }));
+  worker.send(JSON.stringify({
+    type: 'hello',
+    token: workerToken,
+    supports_threads: supportsThreads,
+    supports_progress: supportsProgress,
+    supports_work: supportsWork,
+    ...(supportsProgress ? { max_timeout_ms: 900_000 } : {}),
+  }));
   assert.equal(JSON.parse((await response)[0]).type, 'ready');
   return worker;
 }
@@ -62,11 +69,13 @@ test('modern workers report progress and read a timed-out chat without dispatchi
   const accepted = await gateway.submit({ prompt: 'Review these sources.' });
   const { job_id } = await accepted.json();
   const run = JSON.parse((await waiting)[0]);
-  assert.equal(run.timeout_ms, 600_000);
+  assert.equal(run.timeout_ms, 900_000);
+  const qUuid = '11111111-2222-4333-8444-555555555555';
   const thread_uuid = 'fb271fd5-01ad-4af7-b685-323508540969';
   const url = `https://otter.ai/otter-chat?threadUUID=${thread_uuid}`;
   const post = (type, fields) => worker.send(JSON.stringify({ type, id: run.id, ...fields }));
   const pong = once(worker, 'message');
+  post('submitted', { query_message_uuid: qUuid });
   post('thread', { thread_url: url });
   post('progress', { phase: 'generating' });
   post('progress', { phase: 'not_a_phase' });
@@ -74,12 +83,15 @@ test('modern workers report progress and read a timed-out chat without dispatchi
   await pong;
   const running = await gateway.status(job_id);
   assert.equal(running.status, 'running');
+  assert.equal(running.submitted, true);
+  assert.equal(running.query_message_uuid, qUuid);
   assert.equal(running.phase, 'generating');
   assert.ok(running.last_progress_at);
   post('progress', { phase: 'final_check' });
   post('error', { code: 'otter_timeout' });
   const failed = await gateway.status(job_id, 1000);
   assert.equal(failed.status, 'failed');
+  assert.equal(failed.submitted, true);
   assert.equal(failed.phase, 'final_check');
 
   const read = query => fetch(`${gateway.base}/v1/thread?${query}`, { headers: gateway.headers });
@@ -91,9 +103,22 @@ test('modern workers report progress and read a timed-out chat without dispatchi
     assert.equal(command.type, 'fetch_thread');
     assert.equal(command.prompt, undefined);
     assert.equal(command.thread_url, url);
-    worker.send(JSON.stringify({ type: 'result', id: command.id, text: 'Late answer.', thread_url: url }));
+    if (query.startsWith('job_id=')) {
+      assert.equal(command.query_message_uuid, qUuid);
+      assert.match(command.prompt_sha256, /^[a-f0-9]{64}$/);
+    } else {
+      assert.equal(command.query_message_uuid, undefined);
+      assert.equal(command.prompt_sha256, undefined);
+    }
+    worker.send(JSON.stringify({
+      type: 'result',
+      id: command.id,
+      text: 'Late answer.',
+      thread_url: url,
+      ...(query.startsWith('job_id=') ? { matched_turn: true } : {}),
+    }));
     const body = await (await response).json();
-    assert.equal(body.scope, 'latest_in_thread');
+    assert.equal(body.scope, query.startsWith('job_id=') ? 'matched_job_turn' : 'latest_in_thread');
     assert.equal(body.answer, 'Late answer.');
     assert.equal(body.otter_thread_url, url);
   }
@@ -365,4 +390,77 @@ test('one task runs at a time, and a timeout cancels instead of resubmitting', a
   const expired = await first;
   assert.equal(expired.status, 504);
   assert.deepEqual(JSON.parse((await cancellation)[0]), { type: 'cancel', id: task.id });
+});
+
+test('rejects reasoning_effort input, loads legacy effort records, blocks unsubmitted thread reads, and supports >100k Cyrillic answers', async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-hardening-test-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+
+  const legacyId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const legacyUrl = 'https://otter.ai/otter-chat?threadUUID=fb271fd5-01ad-4af7-b685-323508540969';
+  await writeFile(join(jobsDir, `${legacyId}.json`), JSON.stringify({
+    version: 1,
+    job_id: legacyId,
+    created_ms: Date.now() - 1000,
+    updated_ms: Date.now() - 500,
+    order: 1,
+    source_urls: [],
+    reasoning_effort: 'low',
+    fingerprint: createHash('sha256').update('Legacy prompt').digest('hex'),
+    status: 'ready_for_review',
+    result: { answer: 'Legacy reply', otter_thread_url: legacyUrl, client_reasoning_effort: 'low' },
+  }));
+
+  const gateway = await start(t, { jobsDir });
+  const worker = await connectWorker(gateway, true, true, true);
+  assert.equal((await gateway.status(legacyId)).status, 'ready_for_review');
+
+  for (const effort of ['low', 'max']) {
+    const rejected = await gateway.submit({ prompt: 'Effort should be rejected', reasoning_effort: effort });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error.code, 'invalid_request');
+  }
+
+  // Simulate otter_unavailable before submit on a shared conversation_key
+  const firstRun = once(worker, 'message');
+  const firstDone = await (await gateway.submit({ prompt: 'First shared', conversation_key: 'codex:proj' })).json();
+  const firstCmd = JSON.parse((await firstRun)[0]);
+  worker.send(JSON.stringify({ type: 'result', id: firstCmd.id, text: 'Old answer', thread_url: legacyUrl }));
+  await gateway.status(firstDone.job_id, 2000);
+
+  const secondRun = once(worker, 'message');
+  const secondSub = await (await gateway.submit({ prompt: 'Never loaded', conversation_key: 'codex:proj' })).json();
+  const secondCmd = JSON.parse((await secondRun)[0]);
+  worker.send(JSON.stringify({ type: 'error', id: secondCmd.id, code: 'otter_unavailable' }));
+  const secondFailed = await gateway.status(secondSub.job_id, 2000);
+  assert.equal(secondFailed.status, 'failed');
+  assert.equal(secondFailed.submitted, false);
+  assert.equal(secondFailed.error.code, 'otter_unavailable');
+
+  const blockedRead = await fetch(`${gateway.base}/v1/thread?job_id=${secondSub.job_id}`, { headers: gateway.headers });
+  assert.equal(blockedRead.status, 409);
+  assert.equal((await blockedRead.json()).error.code, 'otter_not_submitted');
+
+  // Large Cyrillic answer (>120k chars, >240KB UTF-8) passes WebSocket & MAX_ANSWER
+  const bigRun = once(worker, 'message');
+  const bigSub = await (await gateway.submit({ prompt: 'Big output' })).json();
+  const bigCmd = JSON.parse((await bigRun)[0]);
+  const bigAnswer = 'Я'.repeat(130_000);
+  worker.send(JSON.stringify({ type: 'result', id: bigCmd.id, text: bigAnswer, thread_url: legacyUrl }));
+  const bigDone = await gateway.status(bigSub.job_id, 2000);
+  assert.equal(bigDone.status, 'ready_for_review');
+  assert.equal(bigDone.result.answer.length, 130_000);
+
+  // Un-reloaded 0.4.0 worker (supports_progress=true without max_timeout_ms) gets capped at 600_000
+  worker.close();
+  await once(worker, 'close');
+  const worker040 = await gateway.connect();
+  await once(worker040, 'open');
+  const ready040 = once(worker040, 'message');
+  worker040.send(JSON.stringify({ type: 'hello', token: workerToken, supports_threads: true, supports_progress: true, supports_work: true }));
+  assert.equal(JSON.parse((await ready040)[0]).type, 'ready');
+  const cappedRun = once(worker040, 'message');
+  await gateway.submit({ prompt: 'Legacy 0.4.0 cap test' });
+  const cappedCmd = JSON.parse((await cappedRun)[0]);
+  assert.equal(cappedCmd.timeout_ms, 600_000);
 });

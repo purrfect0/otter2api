@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHash, webcrypto } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { readOtterRun, runInOtter } from '../extension/otter.js';
@@ -167,8 +169,8 @@ test('a saved link showing the empty-chat welcome cannot be used to read or send
   hasMessageBody = false;
 
   hasTurn = true;
-  assert.equal((await run(null)).code, 'otter_thread_pending');
-  assert.equal((await run('Follow up')).code, 'otter_thread_unavailable');
+  assert.equal((await run(null)).code, 'otter_thread_generating');
+  assert.equal((await run('Follow up')).code, 'otter_thread_busy');
 
   hasTurn = false;
   document.readyState = 'loading';
@@ -177,4 +179,127 @@ test('a saved link showing the empty-chat welcome cannot be used to read or send
   context.location = new URL('https://otter.ai/otter-chat');
   assert.equal((await run(null)).code, 'otter_thread_empty');
   assert.equal((await run('Follow up')).code, 'otter_thread_empty');
+});
+
+test('main-effort.js always injects reasoning_effort max and records query UUID', async () => {
+  const effortScript = readFileSync(new URL('../extension/main-effort.js', import.meta.url), 'utf8');
+  const sent = [];
+  const attrs = new Map();
+  const qUuid = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE';
+  const documentElement = {
+    getAttribute: name => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: name => attrs.delete(name),
+  };
+  const location = new URL('https://otter.ai/otter-chat');
+  const window = {
+    location,
+    fetch: async (_, init) => {
+      sent.push(JSON.parse(init.body));
+      const payload = { message: { uuid: qUuid } };
+      return { clone: () => ({ json: async () => payload }) };
+    },
+  };
+  const context = createContext({ window, URL, document: { documentElement } });
+  runInContext(effortScript, context);
+  await window.fetch('https://otter.ai/forward/api/v1/chat/session/s1/message', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'Hello', mode: 'work', reasoning_effort: 'low' }),
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(sent, [{ text: 'Hello', mode: 'work', reasoning_effort: 'max' }]);
+  assert.equal(attrs.get('data-otter2api-query-uuid'), qUuid.toLowerCase());
+});
+
+test('DOM responseText strips Thinking prefix and joins multi-block prose', async () => {
+  const thread = 'https://otter.ai/otter-chat?threadUUID=fb271fd5-01ad-4af7-b685-323508540969';
+  const visible = { getClientRects: () => [1] };
+  const button = label => ({ ...visible, getAttribute: field => field === 'aria-label' ? label : null });
+  const edit = button('Edit message');
+  const retry = button('Retry response generation');
+  edit.compareDocumentPosition = candidate => candidate === retry ? 4 : 2;
+  const block1 = { ...visible, innerText: 'Thinking...\nFirst section' };
+  const block2 = { ...visible, innerText: 'Second section' };
+  const thinkingOnly = { ...visible, innerText: 'Thinking...' };
+  retry.parentElement = {
+    contains: () => false,
+    querySelectorAll: selector => selector.startsWith('[class~') ? [thinkingOnly, block1, block2] : [retry, button('Copy response')],
+  };
+  const main = {
+    querySelector: () => ({ ...visible }),
+    querySelectorAll: selector => selector.startsWith('h1') ? [] : [edit, retry],
+  };
+  const context = createContext({
+    location: new URL(thread),
+    URL,
+    Date,
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    setTimeout: callback => callback(),
+    document: { readyState: 'complete', querySelector: () => main },
+  });
+  const result = await runInContext(`(${runInOtter.toString()})(null, ${Date.now() + 10_000}, ${JSON.stringify(thread)})`, context);
+  assert.equal(result.text, 'First section\n\nSecond section');
+});
+
+test('fetch_thread uses list_chat_message_history for exact turn matching, error detection, and streaming state', async () => {
+  const thread = 'https://otter.ai/otter-chat?threadUUID=fb271fd5-01ad-4af7-b685-323508540969';
+  const visible = { getClientRects: () => [1] };
+  const main = {
+    querySelector: () => ({ ...visible }),
+    querySelectorAll: () => [],
+  };
+  const q1 = '11111111-1111-4111-8111-111111111111';
+  const q2 = '22222222-2222-4222-8222-222222222222';
+  const q3 = '33333333-3333-4333-8333-333333333333';
+  const prompt1 = 'First task in shared thread';
+  const prompt1Hash = createHash('sha256').update(prompt1).digest('hex');
+
+  let messages = [
+    { type: 'bot_query', uuid: q1, text: prompt1, created_at: 100 },
+    { type: 'bot_response', uuid: 'r1', query_message_uuid: q1, finished: true, is_error: false, text: 'Exact answer for turn 1', created_at: 101 },
+    { type: 'bot_query', uuid: q2, text: 'Later task', created_at: 200 },
+    { type: 'bot_response', uuid: 'r2', query_message_uuid: q2, finished: true, is_error: false, text: 'Newer turn 2 answer', created_at: 201 },
+  ];
+
+  const runRead = async (opts, deadlineOffset = 5000) => {
+    const context = createContext({
+      location: new URL(thread),
+      URL,
+      Date,
+      TextEncoder,
+      Uint8Array,
+      crypto: webcrypto,
+      fetch: async () => ({ ok: true, json: async () => ({ messages_history: { messages } }) }),
+      getComputedStyle: () => ({ visibility: 'visible' }),
+      setTimeout: callback => callback(),
+      document: { readyState: 'complete', querySelector: () => main },
+    });
+    return runInContext(`(${runInOtter.toString()})(null, ${Date.now() + deadlineOffset}, ${JSON.stringify(thread)}, 'r', ${JSON.stringify(opts)})`, context);
+  };
+
+  // Matches historical turn 1 by promptSha256 even after turn 2 exists
+  const matchedByHash = await runRead({ promptSha256: prompt1Hash });
+  assert.equal(matchedByHash.text, 'Exact answer for turn 1');
+  assert.equal(matchedByHash.matched_turn, true);
+  assert.equal(matchedByHash.query_message_uuid, q1);
+
+  // Reports otter_not_submitted if prompt does not exist in non-empty history
+  const notFound = await runRead({ promptSha256: 'f'.repeat(64) });
+  assert.equal(notFound.code, 'otter_not_submitted');
+
+  // Detects remote is_error: true -> otter_remote_error
+  messages = [
+    { type: 'bot_query', uuid: q3, text: 'Errored turn', created_at: 300 },
+    { type: 'bot_response', uuid: 'r3', query_message_uuid: q3, finished: true, is_error: true, text: 'Something went wrong', created_at: 301 },
+  ];
+  const remoteErr = await runRead({ queryMessageUuid: q3 });
+  assert.equal(remoteErr.code, 'otter_remote_error');
+
+  // Detects finished: false -> otter_thread_generating (using short readBy window)
+  messages = [
+    { type: 'bot_query', uuid: q3, text: 'Streaming turn', created_at: 300 },
+    { type: 'bot_response', uuid: 'r3', query_message_uuid: q3, finished: false, is_error: false, text: '', created_at: 301 },
+  ];
+  const generating = await runRead({ queryMessageUuid: q3 }, 100);
+  assert.equal(generating.code, 'otter_thread_generating');
 });

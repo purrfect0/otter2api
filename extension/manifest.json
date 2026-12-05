@@ -18,5 +18,17 @@
   ],
   "action": {
     "default_title": "Otter2API"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://otter.ai/*"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "js": [
+        "main-effort.js"
+      ]
+    }
+  ]
 }

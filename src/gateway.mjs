@@ -4,7 +4,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { JOB_TIMEOUT_MS, LEGACY_JOB_TIMEOUT_MS, THREAD_READ_TIMEOUT_MS } from '../extension/chat-contract.js';
 import {
   assertOtterPromptLength, buildPrompt, fetchThreadSchema, GatewayError, jobPhaseSchema,
-  MAX_ANSWER, MODEL, prepareSubmission, statusInputSchema, threadUrl, VERSION,
+  MAX_ANSWER, MODEL, prepareSubmission, statusInputSchema, threadUrl, validUuid, VERSION,
 } from './contract.mjs';
 import { createJobStore } from './jobs.mjs';
 
@@ -15,16 +15,21 @@ const errors = {
   browser_busy: [409, 'The browser worker is finishing a previous Otter task.'],
   browser_disconnected: [502, 'The browser disconnected during the run. Check Otter chat history before retrying.'],
   otter_timeout: [504, 'The gateway did not capture a completed answer before the deadline. Check the original Otter chat before retrying.'],
-  otter_idle_timeout: [504, 'No visible response progress was detected for three minutes and the final check found no completed answer. Read the existing chat before retrying.'],
+  otter_idle_timeout: [504, 'No visible response progress was detected before the inactivity limit and the final check found no completed answer. Read the existing chat before retrying.'],
+  otter_unavailable: [503, 'Otter Chat did not finish loading before the message was sent. The task was NOT submitted — safe to retry.'],
+  otter_not_submitted: [409, 'This job was never submitted to Otter. Do not reuse an earlier chat reply; submit a new job instead.'],
   otter_read_lost: [502, 'The browser lost the page state after submission. Read the existing chat before retrying.'],
   otter_login: [503, 'Sign in to Otter in the browser profile used by Otter2API, or run .\\Start-Headless.cmd -Login for headless mode.'],
   otter_interface: [502, 'The Otter Chat composer or send control could not be used.'],
   otter_work_unavailable: [409, 'Otter Work could not be selected in this browser session. The message was not sent.'],
   otter_blocked: [502, 'Otter stopped the run or requested an action in its web interface.'],
+  otter_remote_error: [502, 'Otter returned an error instead of a completed answer for this turn. Open the chat or retry in a new turn.'],
   otter_answer: [502, 'A complete Otter answer could not be read from the browser.'],
   otter_thread_url: [502, 'Otter returned an answer without a usable chat link. Check Otter history before retrying.'],
   otter_thread_unavailable: [409, 'The saved Otter chat is unavailable or has an unfinished turn. Check the saved chat before retrying.'],
+  otter_thread_busy: [409, 'This shared Otter chat is still finishing an earlier turn. Recover that turn with otter_fetch_thread before sending a new task.'],
   otter_thread_empty: [409, 'The saved Otter link opened the new-chat screen. Check access from the signed-in Otter account. Use a new conversation_key only if you intend to start a new chat.'],
+  otter_thread_generating: [409, 'Otter is still actively generating the response in this chat. Poll otter_fetch_thread again shortly.'],
   otter_thread_pending: [409, 'The latest message in this chat has no readable completed answer yet. Try the read again later.'],
   otter_thread_missing: [404, 'This job has no saved Otter chat link.'],
   browser_upgrade_required: [503, 'Reload the Otter2API extension or restart Start-Headless.cmd to update the browser worker.'],
@@ -84,11 +89,12 @@ async function readBody(req) {
 export function createGateway({
   apiToken, workerToken, workerOrigin, timeoutMs = 105_000, jobTimeoutMs = JOB_TIMEOUT_MS, jobsDir, onJobError = () => {},
 }) {
-  const wsServer = new WebSocketServer({ noServer: true, maxPayload: MAX_BODY, perMessageDeflate: false });
+  const wsServer = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
   let worker = null;
   let workerSupportsThreads = false;
   let workerSupportsProgress = false;
   let workerSupportsWork = false;
+  let workerMaxTimeoutMs = LEGACY_JOB_TIMEOUT_MS;
   let job = null;
   let jobs;
   let dispatching;
@@ -128,10 +134,11 @@ export function createGateway({
         assertOtterPromptLength(next.prompt);
         if (next.conversation_key && !workerSupportsThreads) throw failure('browser_upgrade_required');
         result = await run(next.prompt, new AbortController().signal, {
-          deadlineMs: workerSupportsProgress ? jobTimeoutMs : Math.min(jobTimeoutMs, LEGACY_JOB_TIMEOUT_MS),
+          deadlineMs: Math.min(jobTimeoutMs, workerMaxTimeoutMs),
           thread: next.otter_thread_url,
           onThread: url => jobs.linkThread(next.job_id, url),
           onProgress: phase => jobs.reportProgress(next.job_id, phase),
+          onSubmitted: queryUuid => jobs.markSubmitted(next.job_id, queryUuid),
         });
         if (!result.url) throw failure('otter_thread_url');
       } catch (error) {
@@ -139,6 +146,7 @@ export function createGateway({
         jobs.fail(next, { code: detail.code, message: detail.message });
         return;
       }
+      if (result.queryUuid) jobs.markSubmitted(next.job_id, result.queryUuid);
       jobs.complete(next, { answer: result.content, otter_thread_url: result.url });
     })().catch(reportStoreError).finally(() => {
       dispatching = undefined;
@@ -150,7 +158,9 @@ export function createGateway({
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
   }
 
-  function run(prompt, signal, { deadlineMs = timeoutMs, thread, onThread, onProgress } = {}) {
+  function run(prompt, signal, {
+    deadlineMs = timeoutMs, thread, queryMessageUuid, promptSha256, onThread, onProgress, onSubmitted,
+  } = {}) {
     if (signal.aborted) throw failure('client_cancelled');
     if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
     if (prompt !== undefined && !workerSupportsWork) throw failure('browser_upgrade_required');
@@ -190,11 +200,25 @@ export function createGateway({
           cancel('job_store_unavailable');
         }
       }
-      job = { id, owner, finish, thread, linkThread, reportProgress };
+      function markSubmitted(queryUuid) {
+        try { onSubmitted?.(queryUuid); } catch {
+          reportStoreError();
+          cancel('job_store_unavailable');
+        }
+      }
+      job = { id, owner, finish, thread, linkThread, reportProgress, markSubmitted };
       signal.addEventListener('abort', abort, { once: true });
       send(owner, {
-        ...(prompt === undefined ? { type: 'fetch_thread' } : { type: 'run', mode: 'work', prompt }),
-        id, timeout_ms: deadlineMs, thread_url: thread,
+        ...(prompt === undefined
+          ? {
+              type: 'fetch_thread',
+              ...(queryMessageUuid ? { query_message_uuid: queryMessageUuid } : {}),
+              ...(promptSha256 ? { prompt_sha256: promptSha256 } : {}),
+            }
+          : { type: 'run', mode: 'work', prompt }),
+        id,
+        timeout_ms: deadlineMs,
+        thread_url: thread,
       });
     });
   }
@@ -226,6 +250,9 @@ export function createGateway({
         workerSupportsThreads = msg.supports_threads === true;
         workerSupportsProgress = msg.supports_progress === true;
         workerSupportsWork = msg.supports_work === true;
+        workerMaxTimeoutMs = Number.isInteger(msg.max_timeout_ms) && msg.max_timeout_ms >= LEGACY_JOB_TIMEOUT_MS
+          ? Math.min(msg.max_timeout_ms, JOB_TIMEOUT_MS)
+          : (workerSupportsProgress ? 600_000 : LEGACY_JOB_TIMEOUT_MS);
         send(socket, { type: 'ready' });
         pump();
         return;
@@ -237,6 +264,10 @@ export function createGateway({
           const phase = jobPhaseSchema.safeParse(msg.phase);
           if (phase.success) job.reportProgress(phase.data);
         }
+        if (msg.type === 'submitted') {
+          const queryUuid = validUuid(msg.query_message_uuid) ? msg.query_message_uuid.toLowerCase() : undefined;
+          job.markSubmitted(queryUuid);
+        }
         if (msg.type === 'thread' && !job.thread) {
           const url = threadUrl(msg.thread_url);
           if (url) job.linkThread(url);
@@ -245,9 +276,11 @@ export function createGateway({
         if (msg.type === 'result') {
           const content = typeof msg.text === 'string' ? msg.text.trim() : '';
           const url = threadUrl(msg.thread_url);
+          const queryUuid = validUuid(msg.query_message_uuid) ? msg.query_message_uuid.toLowerCase() : undefined;
+          const matchedTurn = msg.matched_turn === true;
           if (!content || content.length > MAX_ANSWER) job.finish(failure('otter_answer'));
           else if (job.thread && job.thread !== url) job.finish(failure('otter_thread_url'));
-          else if (!url || job.linkThread(url)) job.finish(null, { id: job.id, content, url });
+          else if (!url || job.linkThread(url)) job.finish(null, { id: job.id, content, url, queryUuid, matchedTurn });
         }
       }
     });
@@ -294,13 +327,30 @@ export function createGateway({
         if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
         if (!workerSupportsProgress) throw failure('browser_upgrade_required');
         const { job_id, thread_uuid } = input.data;
-        const thread = thread_uuid
-          ? `https://otter.ai/otter-chat?threadUUID=${thread_uuid.toLowerCase()}`
-          : (await useStore(store => store.status(job_id, 0, caller.signal))).otter_thread_url;
+        let thread;
+        let queryMessageUuid;
+        let promptSha256;
+        if (thread_uuid) {
+          thread = `https://otter.ai/otter-chat?threadUUID=${thread_uuid.toLowerCase()}`;
+        } else {
+          const meta = await useStore(store => store.lookupForThreadRead(job_id));
+          if (meta.submitted === false) throw failure('otter_not_submitted');
+          thread = meta.otter_thread_url;
+          queryMessageUuid = meta.query_message_uuid;
+          promptSha256 = meta.fingerprint;
+        }
         if (!thread) throw failure('otter_thread_missing');
-        const result = await run(undefined, caller.signal, { thread, deadlineMs: THREAD_READ_TIMEOUT_MS });
+        const result = await run(undefined, caller.signal, {
+          thread,
+          queryMessageUuid,
+          promptSha256,
+          deadlineMs: THREAD_READ_TIMEOUT_MS,
+        });
         return json(res, 200, {
-          scope: 'latest_in_thread', ...(job_id ? { job_id } : {}), otter_thread_url: result.url, answer: result.content,
+          scope: result.matchedTurn ? 'matched_job_turn' : 'latest_in_thread',
+          ...(job_id ? { job_id } : {}),
+          otter_thread_url: result.url,
+          answer: result.content,
         });
       }
       if (req.method === 'GET' && req.url?.startsWith('/v1/jobs/')) {

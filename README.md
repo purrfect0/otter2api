@@ -101,7 +101,7 @@ codex mcp add otter2api -- "$node" "$server"
 | --- | --- |
 | `otter_submit` | Поставить задачу в очередь и получить `job_id`. Для проекта задайте постоянный ключ, например `codex:my-project`. |
 | `otter_status` | Прочитать тот же `job_id`. При `ready_for_review` доступны `result.answer` и ссылка на чат. |
-| `otter_fetch_thread` | Прочитать последний готовый ответ в существующем чате. При восстановлении после таймаута сверяйте ответ с исходным заданием. |
+| `otter_fetch_thread` | Прочитать ответ в существующем чате (по `job_id` с привязкой к ходу задания `matched_job_turn` или по `thread_uuid`). Если задание не было отправлено (`otter_not_submitted`), чтение отказывает вместо возврата чужого ответа. |
 | `otter_ask` | Задать короткий синхронный вопрос в отдельном чате. |
 
 Для нового задания используйте новый `request_id`. Повтор с тем же идентификатором и входными данными возвращает прежнее задание. Без `conversation_key` создаётся отдельный чат Work.
@@ -119,7 +119,10 @@ codex mcp add otter2api -- "$node" "$server"
 | `browser profile is already open` | Закрой открытое окно входа Otter или останови уже запущенный процесс `Start-Headless.cmd`. |
 | `otter_login` или `otter_work_unavailable` | В обычном браузере войди в Otter и проверь режим Work; в headless-режиме запусти `.\Start-Headless.cmd -Login`. |
 | `otter_thread_empty` | Otter показал экран нового чата по старой ссылке. Проверь аккаунт и доступ к истории. |
-| `otter_timeout` или `otter_idle_timeout` | Вызови `otter_fetch_thread` по `job_id` и проверь историю перед повторной отправкой. |
+| `otter_unavailable` / `otter_not_submitted` | Вкладка чата не загрузилась до отправки — сообщение **не отправлялось**, можно безопасно повторить новое задание. |
+| `otter_thread_generating` / `otter_thread_busy` | Otter ещё генерирует ответ в этом чате. Проверь `otter_fetch_thread` чуть позже вместо повторного `otter_submit`. |
+| `otter_remote_error` | Сам Otter завершил ход с ошибкой (`is_error`). Открой чат по ссылке или отправь задание заново. |
+| `otter_timeout` или `otter_idle_timeout` | Проверь `submitted` в статусе: если `true`, вызови `otter_fetch_thread` по `job_id` перед повторной отправкой. |
 
 ## Для разработки
 

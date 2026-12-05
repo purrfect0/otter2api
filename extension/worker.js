@@ -1,4 +1,4 @@
-import { JOB_TIMEOUT_MS, threadUrl } from './chat-contract.js';
+import { JOB_TIMEOUT_MS, threadUrl, validUuid } from './chat-contract.js';
 import { monitorResponse } from './browser-run.js';
 import { readOtterRun, runInOtter } from './otter.js';
 import * as pairing from './pairing.js';
@@ -45,30 +45,35 @@ async function otterLoaded(job) {
     const tab = await chrome.tabs.get(job.tabId);
     if (!tab.pendingUrl) {
       const url = tab.url?.startsWith('https://otter.ai/') ? new URL(tab.url) : null;
+      if (url && /(?:login|sign.?in|auth)/i.test(url.pathname)) return 'otter_login';
       const newChat = url?.pathname === '/otter-chat' && !url.searchParams.has('threadUUID');
       const matchesChat = job.requestedThread ? threadUrl(tab.url) === job.requestedThread : newChat;
       // The chat DOM can be ready while unrelated resources keep the tab loading.
       if (matchesChat) return null;
       if (tab.status === 'complete') {
-        if (!url || /(?:login|sign.?in|auth)/i.test(url.pathname)) return 'otter_login';
+        if (!url) return 'otter_login';
         if (job.requestedThread && newChat) return 'otter_thread_empty';
         return job.requestedThread ? 'otter_thread_unavailable' : 'otter_interface';
       }
     }
     await new Promise(resolve => setTimeout(resolve, 200));
   }
-  return 'otter_timeout';
+  return 'otter_unavailable';
 }
 
 async function execute(socket, message) {
-  const { id, prompt, timeout_ms, thread_url } = message;
+  const { id, prompt, timeout_ms, thread_url, query_message_uuid: queryMessageUuid, prompt_sha256: promptSha256 } = message;
   const readOnly = message.type === 'fetch_thread';
   if (activeJob) {
     send(socket, { type: 'error', id, code: 'browser_busy' });
     return;
   }
   if (typeof id !== 'string' || (!readOnly && (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 18_000)) ||
-      !Number.isInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > JOB_TIMEOUT_MS) return;
+      !Number.isInteger(timeout_ms) || timeout_ms < 1) return;
+  if (timeout_ms > JOB_TIMEOUT_MS) {
+    send(socket, { type: 'error', id, code: 'browser_upgrade_required' });
+    return;
+  }
   if (!readOnly && message.mode !== 'work') {
     send(socket, { type: 'error', id, code: 'browser_upgrade_required' });
     return;
@@ -82,8 +87,18 @@ async function execute(socket, message) {
   const job = { id, socket, requestedThread, deadline: Date.now() + timeout_ms, cancelled: false };
   activeJob = job;
   let reply;
+  let sentSubmitted = false;
+  let sentQueryUuid = null;
   const report = phase => {
     if (!readOnly && !job.cancelled) send(socket, { type: 'progress', id, phase });
+  };
+  const notifySubmitted = uuid => {
+    const clean = validUuid(uuid) ? uuid.toLowerCase() : null;
+    if (!readOnly && !job.cancelled && (!sentSubmitted || (clean && !sentQueryUuid))) {
+      sentSubmitted = true;
+      if (clean) sentQueryUuid = clean;
+      send(socket, { type: 'submitted', id, ...(clean ? { query_message_uuid: clean } : {}) });
+    }
   };
   try {
     report('opening_chat');
@@ -104,14 +119,19 @@ async function execute(socket, message) {
         return frames?.[0]?.result;
       };
       report('preparing_message');
-      let result = await inject(runInOtter, [readOnly ? null : prompt, job.deadline, requestedThread, id]);
+      const runOptions = readOnly && (queryMessageUuid || promptSha256)
+        ? { ...(queryMessageUuid ? { queryMessageUuid } : {}), ...(promptSha256 ? { promptSha256 } : {}) }
+        : null;
+      let result = await inject(runInOtter, [readOnly ? null : prompt, job.deadline, requestedThread, id, runOptions]);
       if (result?.submitted && !job.cancelled) {
         job.submitted = true;
+        notifySubmitted(result.query_message_uuid);
         result = await monitorResponse({
           deadline: job.deadline - 3_000,
           read: async () => {
             const snapshot = await inject(readOtterRun, [id]);
             announceThread(job, snapshot?.thread_url);
+            if (snapshot?.query_message_uuid) notifySubmitted(snapshot.query_message_uuid);
             return snapshot;
           },
           report,
@@ -120,14 +140,28 @@ async function execute(socket, message) {
       }
       if (job.cancelled) return;
       reply = result?.text
-        ? { type: 'result', id, text: result.text, thread_url: result.thread_url }
+        ? {
+            type: 'result',
+            id,
+            text: result.text,
+            thread_url: result.thread_url,
+            ...(result.matched_turn ? { matched_turn: true } : {}),
+            ...(validUuid(result.query_message_uuid) ? { query_message_uuid: result.query_message_uuid.toLowerCase() } : {}),
+          }
         : { type: 'error', id, code: result?.code ?? 'otter_answer' };
     }
   } catch {
     reply = { type: 'error', id, code: 'otter_interface' };
   } finally {
-    if (readOnly || !job.thread || reply?.code === 'otter_thread_unavailable' || reply?.code === 'otter_thread_empty' ||
-        reply?.code === 'otter_work_unavailable' || (!job.cancelled && reply?.type === 'result')) {
+    const closeFailure = [
+      'otter_thread_unavailable',
+      'otter_thread_empty',
+      'otter_work_unavailable',
+      'otter_thread_busy',
+      'otter_unavailable',
+      'otter_remote_error',
+    ].includes(reply?.code);
+    if (readOnly || !job.thread || closeFailure || (!job.cancelled && reply?.type === 'result')) {
       await removeTab(job.tabId);
     }
     activeJob = undefined;
@@ -146,7 +180,14 @@ function connect() {
   let lastResponse = Date.now();
 
   socket.onopen = () => {
-    send(socket, { type: 'hello', token: pairing.token, supports_threads: true, supports_progress: true, supports_work: true });
+    send(socket, {
+      type: 'hello',
+      token: pairing.token,
+      max_timeout_ms: JOB_TIMEOUT_MS,
+      supports_threads: true,
+      supports_progress: true,
+      supports_work: true,
+    });
     heartbeat = setInterval(() => {
       if (Date.now() - lastResponse > 35_000) socket.close();
       else send(socket, { type: 'ping' });

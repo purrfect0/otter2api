@@ -39,3 +39,24 @@ test('an unchanged view fails after the idle window and a bounded final check', 
   assert.equal(phases.at(-1), 'final_check');
   assert.equal(clock, 40);
 });
+
+test('active streaming extends the inactivity window past idleMs before entering final check', async () => {
+  let clock = 0;
+  const phases = [];
+  const result = await monitorResponse({
+    deadline: 200,
+    idleMs: 20,
+    streamingIdleMs: 60,
+    finalMs: 12,
+    pollMs: 10,
+    now: () => clock,
+    wait: async ms => { clock += ms; },
+    read: async () => clock >= 50
+      ? { text: 'late stream answer', thread_url: 'thread' }
+      : { phase: 'generating', revision: 1, streaming: true },
+    report: phase => phases.push(phase),
+  });
+  assert.equal(result.text, 'late stream answer');
+  assert.equal(phases.includes('final_check'), false);
+  assert.equal(clock, 50);
+});

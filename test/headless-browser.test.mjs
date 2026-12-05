@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cp, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -40,8 +40,14 @@ test('prepareExtension builds separate regular and headless extensions and prese
   const regularManifest = JSON.parse(await readFile(join(regularDir, 'manifest.json'), 'utf8'));
   const headlessManifest = JSON.parse(await readFile(join(headlessDir, 'manifest.json'), 'utf8'));
   assert.equal(regularManifest.key, headlessManifest.key);
-  await assert.rejects(readFile(join(regularDir, 'main-effort.js')), { code: 'ENOENT' });
-  await assert.rejects(readFile(join(headlessDir, 'main-effort.js')), { code: 'ENOENT' });
+  assert.match(regularManifest.version, /^0\.4\.1\.\d+$/);
+  assert.equal(regularManifest.version_name, '0.4.1');
+  assert.match(headlessManifest.version, /^0\.4\.1\.\d+$/);
+  await prepareExtension({ headless: true, runtimeDir });
+  const bumpedHeadlessManifest = JSON.parse(await readFile(join(headlessDir, 'manifest.json'), 'utf8'));
+  assert.notEqual(bumpedHeadlessManifest.version, headlessManifest.version);
+  assert.match(await readFile(join(regularDir, 'main-effort.js'), 'utf8'), /body\.reasoning_effort = 'max'/);
+  assert.match(await readFile(join(headlessDir, 'main-effort.js'), 'utf8'), /body\.reasoning_effort = 'max'/);
 
   const isolatedRepo = join(root, 'repo');
   await cp(new URL('../src/', import.meta.url), join(isolatedRepo, 'src'), { recursive: true });
@@ -59,6 +65,12 @@ test('prepareExtension builds separate regular and headless extensions and prese
 
 test('headless starts only the paired extension in the dedicated profile', async t => {
   const paths = await fixture(t);
+  const swCache = join(paths.profileDir, 'Default', 'Service Worker', 'ScriptCache');
+  const cookiesDir = join(paths.profileDir, 'Default', 'Network');
+  await mkdir(swCache, { recursive: true });
+  await mkdir(cookiesDir, { recursive: true });
+  await writeFile(join(swCache, 'stale'), 'old');
+  await writeFile(join(cookiesDir, 'Cookies'), 'keep');
   const context = {};
   const result = await launchOtterBrowser({
     ...paths,
@@ -76,6 +88,8 @@ test('headless starts only the paired extension in the dedicated profile', async
     },
   });
   assert.equal(result, context);
+  await assert.rejects(access(join(paths.profileDir, 'Default', 'Service Worker')));
+  assert.equal(await readFile(join(cookiesDir, 'Cookies'), 'utf8'), 'keep');
 });
 
 test('login uses the same profile, opens only Otter, and does not attach a second worker', async t => {

@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { access } from 'node:fs/promises';
+import { access, open, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -43,6 +43,16 @@ export async function launchOtterBrowser({
       '--disable-extensions-except=' + extensionDir,
       '--load-extension=' + extensionDir,
     ];
+    let profileLocked = false;
+    try {
+      const handle = await open(join(profileDir, 'lockfile'), 'r+');
+      await handle.close();
+    } catch (error) {
+      if (error?.code === 'EBUSY' || error?.code === 'EPERM') profileLocked = true;
+    }
+    if (!profileLocked) {
+      await rm(join(profileDir, 'Default', 'Service Worker'), { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   let context;

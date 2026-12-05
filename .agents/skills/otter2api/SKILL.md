@@ -36,7 +36,7 @@ Otter видит только `prompt`, `context` и переданные ссы
 | --- | --- |
 | `otter_submit` | **Основной инструмент** для ревью, планов и идей. Обязательно: `prompt`. Дополнительно: `conversation_key`, `request_id`, `context`, `google_docs`, `drive_files`. Возвращает `job_id`. |
 | `otter_status` | Опрос того же `job_id`. Передавай `wait_ms: 25000` (до 25 с за вызов). Возвращает `status`, `phase`, `last_progress_at`, `otter_thread_url` и `result.answer` при `ready_for_review`. |
-| `otter_fetch_thread` | Чтение последнего готового ответа существующего чата по `thread_uuid` или `job_id` (без отправки нового сообщения, `scope: "latest_in_thread"`). |
+| `otter_fetch_thread` | Чтение ответа существующего чата по `job_id` (с привязкой к конкретному ходу задания `scope: "matched_job_turn"` или отказом `otter_not_submitted`, если отправка не состоялась) или по `thread_uuid` (`scope: "latest_in_thread"`). Без отправки нового сообщения. |
 | `otter_ask` | Только для коротких синхронных вопросов в изолированном чате (без `conversation_key`, таймаут шлюза 105 с). |
 
 ## Протокол работы
@@ -54,15 +54,16 @@ Otter видит только `prompt`, `context` и переданные ссы
 4. **Дождись ответа и верифицируй его.**
    - Пока `status` равен `queued` или `running`, повторяй `otter_status` с `wait_ms: 25000`.
    - При `ready_for_review` прочитай `result.answer`, проверь каждое замечание/идею по реальным файлам репозитория, примени только подтверждённые улучшения и укажи пользователю ключевые находки со ссылкой `otter_thread_url`.
-5. **Восстановление после тайм-аута или обрыва (`otter_timeout`, `otter_idle_timeout`, `outcome_unknown`, `browser_disconnected`).**
-   - Сначала вызови `otter_fetch_thread` по `job_id` (или `thread_uuid`), если сохранилась ссылка на тред.
-   - В общем проектном чате сверь, что последний ответ действительно относится к твоему запросу. Если ответ не готов (`otter_thread_pending`), подожди и повтори чтение, не дублируя `otter_submit` вслепую.
+5. **Восстановление после тайм-аута или обрыва (`otter_timeout`, `otter_idle_timeout`, `outcome_unknown`, `browser_disconnected`):**
+   - Сначала проверь поле `submitted`: если `submitted === false` или ошибка `otter_unavailable`, сообщение **не отправлялось** в Otter — можно безопасно повторить новым заданием; не читай старый ответ из общего чата.
+   - При `submitted !== false` вызови `otter_fetch_thread` по `job_id` (или `thread_uuid`). При `otter_thread_generating` / `otter_thread_pending` подожди и повтори чтение, не дублируя `otter_submit` вслепую; при `otter_not_submitted` или `otter_remote_error` отправляй новое задание.
 
 ## Технические ограничения v0.4.1
 
-- Сообщение целиком: до **10 000 единиц UTF-16** (`otter_prompt_too_long`); ответ: до **60 000 символов**; ссылки: до **8 URL** суммарно (`docs.google.com/document/d/...` и `drive.google.com/file/d/...`).
+- Сообщение целиком: до **10 000 единиц UTF-16** (`otter_prompt_too_long`); ответ: до **200 000 символов**; ссылки: до **8 URL** суммарно (`docs.google.com/document/d/...` и `drive.google.com/file/d/...`).
+- Клиентское поле `reasoning_effort` жёстко зафиксировано на `max` в расширении (параметр `reasoning_effort` в `otter_submit` не принимается).
 - Конкурентность и очередь: **1 активная задача** в расширении, до **16 ожидающих задач** в очереди (`MAX_PENDING`), ожидание в очереди до **1 часа**, хранение завершённых записей локально до **7 дней**.
-- Таймауты: фоновая задача (`otter_submit`) до **10 минут**; после **3 минут без видимого прогресса** запускается финальная проверка до **20 секунд** (`phase: "final_check"`). Чтение треда (`otter_fetch_thread`) до **45 секунд**; синхронный `otter_ask` до **105 секунд**.
+- Таймауты: фоновая задача (`otter_submit`) до **15 минут**; при активном стриминге до **7 минут** без видимых изменений (иначе **3 минуты**), затем финальная проверка до **20 секунд** (`phase: "final_check"`). Чтение треда (`otter_fetch_thread`) до **45 секунд**; синхронный `otter_ask` до **105 секунд**.
 - Фазы `phase`: `opening_chat`, `preparing_message`, `waiting_for_response`, `generating`, `reading_response`, `final_check`.
 
 ## Типовые ошибки и действия

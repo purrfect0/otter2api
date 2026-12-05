@@ -38,7 +38,7 @@ serveStdio(() => {
 
   server.registerTool('otter_submit', {
     title: 'Submit an Otter task',
-    description: 'Queue a task in Otter2API and return its job ID. Use a stable conversation_key in agent:project format for all turns in a shared project chat. Omit that key for an isolated chat. Supply accessible source links. Use a different request_id for each logical task and reuse it only to retry that exact submission. Follow that job with otter_status. A background job can run for up to ten minutes, with a three-minute inactivity limit and a final check.',
+    description: 'Queue a task in Otter2API and return its job ID. Use a stable conversation_key in agent:project format for all turns in a shared project chat. Omit that key for an isolated chat. Supply accessible source links. Use a different request_id for each logical task and reuse it only to retry that exact submission. Follow that job with otter_status. A background job can run for up to 15 minutes (up to 7 minutes without visible DOM changes while actively streaming, otherwise 3 minutes) plus a final check.',
     inputSchema: submitSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async (submission, ctx) => {
@@ -64,7 +64,7 @@ serveStdio(() => {
   });
   server.registerTool('otter_fetch_thread', {
     title: 'Read an existing Otter chat',
-    description: 'Read the latest completed answer in an existing Otter chat using either its thread_uuid or a job_id with a saved chat link. This sends no message. In a shared chat check that the latest answer belongs to the intended turn.',
+    description: 'Read a completed answer in an existing Otter chat using either its thread_uuid (latest turn) or a job_id (matches that job’s exact turn when available, or refuses if the job was never submitted). This sends no message.',
     inputSchema: fetchThreadSchema,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   }, async ({ job_id, thread_uuid }, ctx) => {
