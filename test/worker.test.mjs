@@ -6,12 +6,13 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-test('the worker reports the owned chat early and leaves it open after cancellation', async t => {
+for (const active of [false, true]) test(`the worker owns its chat and creates tabs with active=${active}`, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'otter2api-worker-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await cp(new URL('../extension/', import.meta.url), directory, { recursive: true });
   await writeFile(join(directory, 'package.json'), '{"type":"module"}');
-  await writeFile(join(directory, 'pairing.js'), 'export const endpoint = "ws://local/worker", token = "test";');
+  const pairing = 'export const endpoint = "ws://local/worker", token = "test";';
+  await writeFile(join(directory, 'pairing.js'), active ? `${pairing}\nexport const activateTabs = true;` : pairing);
 
   const outbound = [];
   const removed = [];
@@ -38,10 +39,10 @@ test('the worker reports the owned chat early and leaves it open after cancellat
     runtime: { onStartup: ignored, onInstalled: ignored },
     tabs: {
       onUpdated: { addListener(fn) { updated = fn; } },
-      create: async ({ url }) => { opened.push(url); return { id: ++nextTab }; },
+      create: async ({ url, active }) => { opened.push({ url, active }); return { id: ++nextTab }; },
       get: async id => id === 5
         ? { id, status: 'complete', url: 'https://otter.ai/otter-chat' }
-        : { id, status: id >= 3 ? 'loading' : 'complete', url: opened[id - 1] },
+        : { id, status: id >= 3 ? 'loading' : 'complete', url: opened[id - 1].url },
       remove: async id => { removed.push(id); },
     },
     scripting: {
@@ -97,7 +98,7 @@ test('the worker reports the owned chat early and leaves it open after cancellat
   await setImmediate();
   socket.receive({ type: 'cancel', id: 'third' });
   await setImmediate();
-  assert.equal(opened[2], url);
+  assert.equal(opened[2].url, url);
   assert.equal(argumentsByRun[3]?.[2], url, 'begin inspecting the committed chat even while the tab reports loading');
   assert.equal(injectionOptions[3], true);
   assert.deepEqual(removed, [2]);
@@ -114,4 +115,5 @@ test('the worker reports the owned chat early and leaves it open after cancellat
   assert.deepEqual(outbound.at(-1), { type: 'error', id: 'empty-redirect', code: 'otter_thread_empty' });
   assert.equal(injections, 5, 'do not inject the prompt into an empty redirect destination');
   assert.deepEqual(removed, [2, 4, 5]);
+  assert.deepEqual(opened.map(tab => tab.active), Array(5).fill(active));
 });

@@ -1,7 +1,7 @@
 import { JOB_TIMEOUT_MS, threadUrl } from './chat-contract.js';
 import { monitorResponse } from './browser-run.js';
 import { readOtterRun, runInOtter } from './otter.js';
-import { endpoint, token } from './pairing.js';
+import * as pairing from './pairing.js';
 
 const CHAT = 'https://otter.ai/otter-chat';
 let connection;
@@ -87,7 +87,7 @@ async function execute(socket, message) {
   };
   try {
     report('opening_chat');
-    const tab = await chrome.tabs.create({ url: requestedThread ?? CHAT, active: false });
+    const tab = await chrome.tabs.create({ url: requestedThread ?? CHAT, active: pairing.activateTabs === true });
     job.tabId = tab.id;
     if (job.cancelled) return;
     const error = await otterLoaded(job);
@@ -139,14 +139,14 @@ async function execute(socket, message) {
 function connect() {
   if (activeJob || (connection && connection.readyState <= WebSocket.OPEN)) return;
   clearTimeout(retry);
-  const socket = new WebSocket(endpoint);
+  const socket = new WebSocket(pairing.endpoint);
   connection = socket;
   let paired = false;
   let heartbeat;
   let lastResponse = Date.now();
 
   socket.onopen = () => {
-    send(socket, { type: 'hello', token, supports_threads: true, supports_progress: true, supports_work: true });
+    send(socket, { type: 'hello', token: pairing.token, supports_threads: true, supports_progress: true, supports_work: true });
     heartbeat = setInterval(() => {
       if (Date.now() - lastResponse > 35_000) socket.close();
       else send(socket, { type: 'ping' });

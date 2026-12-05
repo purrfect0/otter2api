@@ -1,5 +1,7 @@
 param(
     [switch]$Start,
+    [switch]$Headless,
+    [switch]$Login,
     [switch]$InstallOnly
 )
 
@@ -124,9 +126,52 @@ function Connect-Codex([string]$Node, [string]$Server) {
     Write-Host 'Open a new Codex chat to load the MCP server.'
 }
 
+function Get-GatewayStatus([string]$Node) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $Node 'src/ask.mjs' --status 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) {
+            return ($out -join [Environment]::NewLine)
+        }
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    return $null
+}
+
+function Ensure-HeadlessBrowser([string]$Node) {
+    & $Node 'src/browser.mjs' --check-chromium
+    if ($LASTEXITCODE -eq 0) { return }
+    $lockPath = Join-Path $runtime 'install.lock'
+    try {
+        $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+    } catch {
+        throw "Could not lock $lockPath. Close any other installer window and retry."
+    }
+    try {
+        & $Node 'src/browser.mjs' --check-chromium
+        if ($LASTEXITCODE -eq 0) { return }
+        Write-Host 'Downloading Chromium for headless mode...'
+        & $Node 'node_modules\playwright-core\cli.js' install chromium --no-shell --no-remove
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not download Chromium for headless mode. Run Start-Headless.cmd again.'
+        }
+        & $Node 'src/browser.mjs' --check-chromium
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Chromium for headless mode could not be verified after installation.'
+        }
+    } finally {
+        $lock.Dispose()
+    }
+}
+
 Push-Location -LiteralPath $root
 try {
-    if (!$Start) {
+    if ($Start -and ($Headless -or $Login)) {
+        throw 'Choose either -Start or -Headless.'
+    }
+    if (!$Start -and !$Headless -and !$Login) {
         [IO.Directory]::CreateDirectory($runtime) | Out-Null
         $lockPath = Join-Path $runtime 'install.lock'
         try {
@@ -179,6 +224,56 @@ try {
         Write-Host $extension
         Write-Host 'Sign in on otter.ai. In the same Chromium profile, open chrome://extensions,'
         Write-Host 'turn on Developer mode, select Load unpacked, and paste the folder above.'
+        Write-Host 'Or close this window after setup and run Start-Headless.cmd to use a dedicated background Chromium without visible tabs.'
+    } elseif ($Headless -or $Login) {
+        $node = Find-Node
+        if (!$node -or !(Test-Path -LiteralPath (Join-Path $runtime 'settings.json') -PathType Leaf)) {
+            throw 'Run Install.cmd first.'
+        }
+        if (!(Test-Path -LiteralPath (Join-Path $root 'node_modules\playwright-core\cli.js') -PathType Leaf)) {
+            throw 'Headless browser dependencies are missing. Close any running Otter2API window and run Install.cmd again.'
+        }
+        Ensure-HeadlessBrowser $node
+        $profileDir = Join-Path $runtime 'otter-browser-profile'
+        if ($Login -or !(Test-Path -LiteralPath $profileDir -PathType Container)) {
+            Write-Host 'Opening Chromium for Otter sign-in. Sign in to Otter, check that Work mode is available, then close that window.'
+            & $node 'src/browser.mjs' login
+            if ($LASTEXITCODE -ne 0) { throw 'Otter sign-in window exited with an error.' }
+            if ($Login) {
+                Write-Host 'Sign-in window closed. Run Start-Headless.cmd to start headless mode.'
+                return
+            }
+        }
+        $statusJson = Get-GatewayStatus $node
+        $serverProcess = $null
+        try {
+            if ($statusJson) {
+                $health = ConvertFrom-Json -InputObject $statusJson
+                if ($health.browser_connected) {
+                    throw 'Another Otter2API worker is connected. Disable the extension in your regular browser or close the other headless window first.'
+                }
+                Write-Host 'Using the running Otter2API gateway.'
+            } else {
+                Write-Host 'Starting Otter2API gateway and headless Chromium. Keep this window open.'
+                $serverProcess = Start-Process -FilePath $node -ArgumentList @('src/server.mjs') -WorkingDirectory $root -NoNewWindow -PassThru
+                for ($i = 0; $i -lt 40; $i++) {
+                    if ($serverProcess.HasExited) { break }
+                    $statusJson = Get-GatewayStatus $node
+                    if ($statusJson) { break }
+                    Start-Sleep -Milliseconds 250
+                }
+                if (!$statusJson) {
+                    throw 'The Otter2API gateway could not start. Check if another copy is already using the port.'
+                }
+            }
+            & $node 'src/browser.mjs' headless
+            if ($LASTEXITCODE -ne 0) { throw 'Headless Chromium stopped with an error. Read the message above.' }
+        } finally {
+            if ($serverProcess -and !$serverProcess.HasExited) {
+                Stop-Process -Id $serverProcess.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+        return
     } else {
         $node = Find-Node
     }

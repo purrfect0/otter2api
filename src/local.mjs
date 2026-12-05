@@ -43,7 +43,7 @@ export async function apiRequest(path, body, clientSignal, query) {
   } catch (error) {
     if (clientSignal?.aborted) throw error;
     if (signal.aborted) throw new Error('Local request expired. Check Otter history before retrying.');
-    throw new Error(`Otter2API is unavailable at 127.0.0.1:${port}. Run Start.cmd on Windows or npm start.`);
+    throw new Error(`Otter2API is unavailable at 127.0.0.1:${port}. Run Start.cmd, Start-Headless.cmd, or npm start.`);
   }
   const data = await response.json();
   if (!response.ok) throw new GatewayError(response.status, data.error?.code ?? 'gateway_error', data.error?.message ?? 'Otter2API request failed.');

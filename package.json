@@ -10,11 +10,13 @@
   "scripts": {
     "setup": "node src/setup.mjs",
     "start": "node src/server.mjs",
+    "browser": "node src/browser.mjs",
     "test": "node --test",
     "ask": "node src/ask.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
+    "playwright-core": "1.65.2",
     "ws": "8.23.0",
     "zod": "4.6.7"
   }

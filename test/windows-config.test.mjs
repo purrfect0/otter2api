@@ -1,14 +1,70 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { addAntigravityServer } from '../scripts/connect-antigravity.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const server = {
   command: 'C:/Program Files/nodejs/node.exe',
   args: ['C:/Otter Tools/src/mcp.mjs'],
 };
+
+const ALLOWED_FILES = new Set([
+  '.agents/skills/otter2api/SKILL.md',
+  '.gitattributes',
+  '.gitignore',
+  'Install.cmd',
+  'README.md',
+  'Start-Headless.cmd',
+  'Start.cmd',
+  'docs/AGENT-PROMPT.txt',
+  'docs/OTTER-PERSONA.txt',
+  'docs/bridge.svg',
+  'extension/browser-run.js',
+  'extension/chat-contract.js',
+  'extension/manifest.json',
+  'extension/otter.js',
+  'extension/worker.js',
+  'package-lock.json',
+  'package.json',
+  'scripts/connect-antigravity.mjs',
+  'scripts/install.ps1',
+  'src/ask.mjs',
+  'src/browser.mjs',
+  'src/contract.mjs',
+  'src/gateway.mjs',
+  'src/jobs.mjs',
+  'src/local.mjs',
+  'src/mcp.mjs',
+  'src/server.mjs',
+  'src/setup.mjs',
+  'test/browser-run.test.mjs',
+  'test/gateway.test.mjs',
+  'test/headless-browser.test.mjs',
+  'test/jobs.test.mjs',
+  'test/mcp.test.mjs',
+  'test/otter.test.mjs',
+  'test/windows-config.test.mjs',
+  'test/worker.test.mjs',
+]);
+
+async function walkFiles(root, rel = '') {
+  const out = [];
+  for (const entry of await readdir(join(root, rel), { withFileTypes: true })) {
+    if (['.git', 'node_modules', '.runtime'].includes(entry.name)) continue;
+    const next = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...await walkFiles(root, next));
+    else out.push(next);
+  }
+  return out.sort();
+}
 
 async function configFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'otter-config-'));
@@ -49,4 +105,38 @@ test('preserves both invalid Antigravity config and existing custom Otter2API en
   await writeFile(path, custom);
   await assert.rejects(addAntigravityServer(path, server), /already exists/i);
   assert.equal(await readFile(path, 'utf8'), custom);
+});
+
+test('public release allowlist excludes runtime secrets, personal links, and local experiments', async () => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const files = await walkFiles(root);
+  assert.deepEqual(files, [...ALLOWED_FILES].sort());
+
+  if (existsSync(join(root, '.git'))) {
+    const { stdout } = await execFileAsync('git', ['-C', root, 'ls-files', '--cached', '--others', '--exclude-standard']);
+    const gitFiles = stdout.split(/\r?\n/).filter(Boolean).sort();
+    assert.deepEqual(gitFiles, [...ALLOWED_FILES].sort());
+  }
+
+  const manifest = JSON.parse(await readFile(join(root, 'extension', 'manifest.json'), 'utf8'));
+  assert.equal(Object.hasOwn(manifest, 'key'), false);
+  assert.equal(Object.hasOwn(manifest, 'content_scripts'), false);
+
+  const forbidden = [
+    new RegExp('C:' + '[\\\\/]' + 'Users' + '[\\\\/]' + 'User', 'i'),
+    new RegExp('DESKTOP' + '-', 'i'),
+    new RegExp('H:' + '\\\\' + 'Мой диск', 'i'),
+    new RegExp('1DudGelKKpi9VD_' + 'rlU9HEYao3iSShLl69'),
+    new RegExp('1o_O7feVWUhBg9CiSfwIy64Di4QpSou3h-' + 'HHChPgNi1s'),
+    new RegExp('13\\.' + '143\\.'),
+    new RegExp('192\\.' + '168\\.'),
+    new RegExp('194\\.' + '50\\.'),
+  ];
+
+  for (const rel of files) {
+    const content = await readFile(join(root, rel), 'utf8');
+    for (const pattern of forbidden) {
+      assert.doesNotMatch(content, pattern, `Forbidden pattern ${pattern} matched in ${rel}`);
+    }
+  }
 });

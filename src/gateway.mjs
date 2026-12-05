@@ -11,13 +11,13 @@ import { createJobStore } from './jobs.mjs';
 const LOOPBACK = '127.0.0.1';
 const MAX_BODY = 256 * 1024;
 const errors = {
-  browser_offline: [503, 'The browser worker is offline. Open Chromium with the Otter2API extension enabled.'],
+  browser_offline: [503, 'The browser worker is offline. Open Chromium with the Otter2API extension enabled, or start headless mode with Start-Headless.cmd.'],
   browser_busy: [409, 'The browser worker is finishing a previous Otter task.'],
   browser_disconnected: [502, 'The browser disconnected during the run. Check Otter chat history before retrying.'],
   otter_timeout: [504, 'The gateway did not capture a completed answer before the deadline. Check the original Otter chat before retrying.'],
   otter_idle_timeout: [504, 'No visible response progress was detected for three minutes and the final check found no completed answer. Read the existing chat before retrying.'],
   otter_read_lost: [502, 'The browser lost the page state after submission. Read the existing chat before retrying.'],
-  otter_login: [503, 'Sign in to Otter normally in the browser with the extension enabled.'],
+  otter_login: [503, 'Sign in to Otter in the browser profile used by Otter2API, or run .\\Start-Headless.cmd -Login for headless mode.'],
   otter_interface: [502, 'The Otter Chat composer or send control could not be used.'],
   otter_work_unavailable: [409, 'Otter Work could not be selected in this browser session. The message was not sent.'],
   otter_blocked: [502, 'Otter stopped the run or requested an action in its web interface.'],
@@ -27,7 +27,7 @@ const errors = {
   otter_thread_empty: [409, 'The saved Otter link opened the new-chat screen. Check access from the signed-in Otter account. Use a new conversation_key only if you intend to start a new chat.'],
   otter_thread_pending: [409, 'The latest message in this chat has no readable completed answer yet. Try the read again later.'],
   otter_thread_missing: [404, 'This job has no saved Otter chat link.'],
-  browser_upgrade_required: [503, 'Reload the Otter2API extension to use this operation.'],
+  browser_upgrade_required: [503, 'Reload the Otter2API extension or restart Start-Headless.cmd to update the browser worker.'],
   job_store_unavailable: [503, 'Could not save the Otter chat. Check the gateway log and Otter history.'],
   client_cancelled: [499, 'The client cancelled the task.'],
 };

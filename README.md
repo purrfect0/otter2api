@@ -4,23 +4,37 @@
 
 Локальный шлюз между **Codex**, **Antigravity** и **Otter Work**. Агент отправляет задание через [MCP](https://modelcontextprotocol.io/), расширение выполняет его в уже открытой сессии Otter, а результат возвращается агенту для проверки.
 
-[Установка](#установка) · [Подключение агента](#подключение-агента) · [Пример задания](#первое-задание) · [Если что-то не работает](#если-что-то-не-работает)
+[Установка](#установка) · [Headless-режим](#работа-без-вкладок-и-окна-headless) · [Подключение агента](#подключение-агента) · [Промпты и навык](#промпты-и-навык-агента) · [Первое задание](#первое-задание) · [Если что-то не работает](#если-что-то-не-работает)
 
 ## Установка
 
-Нужны браузер на Chromium 120+ и аккаунт с доступом к [Otter Work](https://help.otter.ai/hc/en-us/articles/19682180167575-Otter-AI-Chat-Overview).
+Нужен аккаунт с доступом к [Otter Work](https://help.otter.ai/hc/en-us/articles/19682180167575-Otter-AI-Chat-Overview). Для работы через обычный браузер нужен Chromium 120+; для фонового режима без окна `Start-Headless.cmd` при необходимости скачивает собственный Chromium.
 
 ### Windows
 
 1. [Скачайте ZIP](https://github.com/purrfect0/otter2api/archive/refs/heads/main.zip), распакуйте его и дважды нажмите `Install.cmd`. Скрипт использует Node.js 22.1+ с npm, если он уже доступен. Иначе он скачает [Node.js 24 LTS](https://nodejs.org/en/blog/release/v24.23.0) для x64 или ARM64, проверит SHA‑256 и распакует его в `.runtime`. Права администратора не нужны.
-2. Выберите `1` для Codex, `2` для Antigravity или `3` для обоих. Шлюз запустится в том же окне. Откройте новый чат в Codex или обновите список MCP в Antigravity. Если у агента уже есть запись `otter2api` с другим путём, проверьте её по [ручной инструкции](#подключение-агента).
-3. Войдите в [Otter](https://otter.ai/). В том же профиле браузера откройте `chrome://extensions`, включите **Режим разработчика** и нажмите **Загрузить распакованное расширение**. Вставьте скопированный установщиком путь. [Инструкция Chromium](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
+2. Выберите `1` для Codex, `2` для Antigravity или `3` для обоих. Откройте новый чат в Codex или обновите список MCP в Antigravity. Если у агента уже есть запись `otter2api` с другим путём, проверьте её по [ручной инструкции](#подключение-агента).
+3. Выберите способ запуска браузера:
+   - **Обычный браузер:** войдите в [Otter](https://otter.ai/), в том же профиле откройте `chrome://extensions`, включите **Режим разработчика**, нажмите **Загрузить распакованное расширение** и вставьте скопированный установщиком путь `.runtime\extension`. В следующий раз запускайте `Start.cmd`. [Инструкция Chromium](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
+   - **Без окна и вкладок (headless):** закройте окно `Install.cmd` и запустите `Start-Headless.cmd`. Подробности — ниже.
 
-Держите окно шлюза открытым. В следующий раз запускайте `Start.cmd`. Для переустановки сначала закройте окно шлюза и запустите `Install.cmd` в той же папке. Оставьте папку на месте, поскольку браузер и MCP используют её абсолютный путь.
+Для переустановки или обновления сначала закройте окно шлюза и запустите `Install.cmd` в той же папке — существующие ключи, сессия и конфигурация headless сохраняются. Оставьте папку на месте, поскольку браузер и MCP используют её абсолютный путь.
+
+### Работа без вкладок и окна (headless)
+
+`Start-Headless.cmd` запускает шлюз и отдельный фоновый Chromium с профилем в `.runtime\otter-browser-profile` и сборкой расширения в `.runtime\headless-extension`. Рабочие вкладки создаются внутри этого процесса и не мешают в обычном окне браузера.
+
+1. После `Install.cmd` закрой окно шлюза (или оставь его открытым) и запусти `Start-Headless.cmd`.
+2. На первом запуске скрипт при необходимости скачает Chromium через Playwright, затем откроет окно входа в Otter.
+3. Войди в свой аккаунт Otter и убедись, что на странице нового диалога открывается режим **Work**. Если вход через Google отклоняется в этом Chromium, войди по email и паролю Otter. Если пароля ещё нет, добавь его по email аккаунта. [Как добавить пароль в Otter](https://help.otter.ai/hc/en-us/articles/360047845154-Change-or-reset-your-password)
+4. Закрой окно входа. Если ранее расширение **Otter2API** было загружено в обычный браузер, отключи его в `chrome://extensions`, потому что шлюз принимает одно подключение worker.
+5. Дальше шлюз и фоновый Chromium работают в окне `Start-Headless.cmd` — держи его открытым. Проверить связь из другого терминала можно командой `npm.cmd run ask -- --status` (`"browser_connected":true` и `"browser_work_ready":true`).
+
+Если сессия Otter истечёт позже, закрой `Start-Headless.cmd` и запусти `.\Start-Headless.cmd -Login` из PowerShell (или `npm.cmd run browser -- login`), войди снова, закрой окно и запусти `Start-Headless.cmd`.
 
 ### Ручная установка на macOS и Linux
 
-Установите [Node.js](https://nodejs.org/) 22.1 или новее и выполните в папке проекта.
+Установите [Node.js](https://nodejs.org/) 22.1 или новее и выполните в папке проекта:
 
 ```sh
 npm ci --ignore-scripts
@@ -28,7 +42,15 @@ npm run setup
 npm start
 ```
 
-Загрузите расширение из `.runtime/extension` и подключите агента по инструкции ниже. Проверить связь можно командой `npm run ask -- --status`. Поля `browser_connected` и `browser_work_ready` должны быть `true`.
+Для обычного браузера загрузите расширение из `.runtime/extension`. Для headless-режима установите Chromium и войдите один раз в отдельный профиль:
+
+```sh
+npx playwright-core install chromium --no-shell --no-remove
+npm run browser -- login
+npm run browser -- headless
+```
+
+Подключите агента по инструкции ниже. Проверить связь можно командой `npm run ask -- --status`. Поля `browser_connected` и `browser_work_ready` должны быть `true`.
 
 ## Подключение агента
 
@@ -65,6 +87,12 @@ codex mcp add otter2api -- "$node" "$server"
 
 Если установщик скачал Node.js, используйте `node.exe` из `.runtime/node-v24.23.0-win-x64` или `.runtime/node-v24.23.0-win-arm64`.
 
+## Промпты и навык агента
+
+- [docs/OTTER-PERSONA.txt](docs/OTTER-PERSONA.txt) — системная инструкция для Otter (**Your persona → Edit** на сайте Otter).
+- [docs/AGENT-PROMPT.txt](docs/AGENT-PROMPT.txt) — готовый промпт для запуска задачи у агента с подключённым MCP `otter2api`.
+- [.agents/skills/otter2api/SKILL.md](.agents/skills/otter2api/SKILL.md) — навык `otter2api` для Antigravity и совместимых агентов (можно скопировать папку `.agents/skills/otter2api` в нужный проект или в `~/.gemini/config/skills/otter2api`).
+
 ## Первое задание
 
 > Передай в Otter через `otter_submit` фрагмент кода и попроси найти ошибки в обработке таймаутов. Дождись `ready_for_review` через `otter_status` и проверь замечания по исходникам.
@@ -72,7 +100,7 @@ codex mcp add otter2api -- "$node" "$server"
 | Инструмент | Когда использовать |
 | --- | --- |
 | `otter_submit` | Поставить задачу в очередь и получить `job_id`. Для проекта задайте постоянный ключ, например `codex:my-project`. |
-| `otter_status` | Проверить тот же `job_id`. При `ready_for_review` доступны `result.answer` и ссылка на чат. |
+| `otter_status` | Прочитать тот же `job_id`. При `ready_for_review` доступны `result.answer` и ссылка на чат. |
 | `otter_fetch_thread` | Прочитать последний готовый ответ в существующем чате. При восстановлении после таймаута сверяйте ответ с исходным заданием. |
 | `otter_ask` | Задать короткий синхронный вопрос в отдельном чате. |
 
@@ -84,20 +112,23 @@ codex mcp add otter2api -- "$node" "$server"
 
 | Что видно | Что проверить |
 | --- | --- |
-| `browser_offline` | Запущен ли шлюз, открыто ли окно нужного профиля и включено ли расширение из `.runtime/extension`. |
-| `browser_upgrade_required` | Повторите установку и перезагрузите карточку расширения в `chrome://extensions`. |
-| `EADDRINUSE` | Закройте окно ранее запущенного шлюза и снова откройте `Start.cmd`. |
-| `otter_login` или `otter_work_unavailable` | Вход в Otter в том же профиле и наличие режима Work на странице нового диалога. |
-| `otter_thread_empty` | Otter показал экран нового чата по старой ссылке. Проверьте аккаунт и доступ к истории. |
-| `otter_timeout` или `otter_idle_timeout` | Вызовите `otter_fetch_thread` по `job_id` и проверьте историю перед повторной отправкой. |
+| `browser_offline` | Запущен ли `Start.cmd` с открытым браузером или `Start-Headless.cmd`. Проверь, что не запущены два профиля с расширением одновременно. |
+| `browser_upgrade_required` | Повтори `Install.cmd` и перезагрузи карточку расширения в `chrome://extensions` или перезапусти `Start-Headless.cmd`. |
+| `EADDRINUSE` / gateway could not start | Закрой ранее запущенное окно `Start.cmd` или `Start-Headless.cmd` и запусти нужный режим заново. |
+| `Another Otter2API worker is connected` | Отключи распакованное расширение в обычном браузере (`chrome://extensions`) или закрой второе окно headless-режима. |
+| `browser profile is already open` | Закрой открытое окно входа Otter или останови уже запущенный процесс `Start-Headless.cmd`. |
+| `otter_login` или `otter_work_unavailable` | В обычном браузере войди в Otter и проверь режим Work; в headless-режиме запусти `.\Start-Headless.cmd -Login`. |
+| `otter_thread_empty` | Otter показал экран нового чата по старой ссылке. Проверь аккаунт и доступ к истории. |
+| `otter_timeout` или `otter_idle_timeout` | Вызови `otter_fetch_thread` по `job_id` и проверь историю перед повторной отправкой. |
 
 ## Для разработки
 
 - `src/mcp.mjs` связывает MCP-клиент со шлюзом на `127.0.0.1:17865`.
 - `src/gateway.mjs` принимает запросы и передаёт их расширению. `src/jobs.mjs` хранит очередь, результаты и привязки к чатам.
+- `src/setup.mjs` генерирует ключи и собирает `.runtime/extension` и `.runtime/headless-extension`. `src/browser.mjs` запускает вход и headless Chromium через `playwright-core`.
 - `extension/worker.js` управляет вкладками. `extension/otter.js` выбирает Work, вводит задание и считывает готовый ответ.
 - `npm.cmd test` запускает тесты. `npm.cmd audit --omit=dev` проверяет зависимости.
 
-Шлюз слушает только локальный адрес. Команда `setup` создаёт ключи подключения для этой установки, а очередь и результаты хранятся в `.runtime`. Эта папка исключена из Git. В Otter передаются текст задания, явно переданный контекст и ссылки.
+Шлюз слушает только локальный адрес. Команда `setup` создаёт ключи подключения для этой установки, а очередь, профиль и результаты хранятся в `.runtime`. Эта папка исключена из Git. В Otter передаются текст задания, явно переданный контекст и ссылки.
 
 Otter2API — независимый проект. Он использует веб-интерфейс Otter Work, поэтому доступ к функциям зависит от аккаунта и изменений на сайте.
