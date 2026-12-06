@@ -62,20 +62,79 @@ export async function addAntigravityServer(path, server) {
   }
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const path = join(homedir(), '.gemini', 'config', 'mcp_config.json');
-  const server = {
-    command: process.execPath,
-    args: [fileURLToPath(new URL('../src/mcp.mjs', import.meta.url))],
-  };
+export async function installSkillFile(sourcePath, destPath) {
+  const content = await readFile(sourcePath);
+  const existing = await readConfig(destPath);
+  if (existing?.equals(content)) return null;
+  await mkdir(dirname(destPath), { recursive: true });
+  if (!existing) {
+    await writeFile(destPath, content, { flag: 'wx', mode: 0o600 });
+    return {};
+  }
+  const temporary = destPath + '.' + randomUUID() + '.tmp';
+  const backup = destPath + '.otter2api-' + randomUUID() + '.bak';
+  let renamed = false;
   try {
-    const change = await addAntigravityServer(path, server);
-    console.log(change === null ? 'Antigravity already configured.' : 'Antigravity configured. Refresh the MCP server list.');
-    if (change?.backup) console.log('Backup: ' + change.backup);
-  } catch (error) {
-    console.error(error.message);
-    console.error('Manual setup: add this entry inside the existing mcpServers object.');
-    console.error(JSON.stringify({ otter2api: server }, null, 2));
-    process.exitCode = 1;
+    await writeFile(temporary, content, { flag: 'wx', mode: 0o600 });
+    await writeFile(backup, existing, { flag: 'wx', mode: 0o600 });
+    if (!(await readConfig(destPath))?.equals(existing)) {
+      throw new Error(`The skill file changed during installation: ${destPath}`);
+    }
+    await rename(temporary, destPath);
+    renamed = true;
+    return { backup };
+  } finally {
+    await unlink(temporary).catch(() => {});
+    if (!renamed) await unlink(backup).catch(() => {});
+  }
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  const home = homedir();
+  const skillSource = fileURLToPath(new URL('../.agents/skills/otter2api/SKILL.md', import.meta.url));
+  if (process.argv.includes('--codex-skill')) {
+    const codexTargets = [...new Set([
+      join(home, '.agents', 'skills', 'otter2api', 'SKILL.md'),
+      join(resolve(process.env.CODEX_HOME?.trim() || join(home, '.codex')), 'skills', 'otter2api', 'SKILL.md'),
+    ])];
+    try {
+      const installed = [];
+      for (const targetPath of codexTargets) {
+        const change = await installSkillFile(skillSource, targetPath);
+        if (change !== null) installed.push({ targetPath, backup: change.backup });
+      }
+      console.log(installed.length ? `Installed Codex skill at ${installed.map((entry) => entry.targetPath).join(', ')}` : 'Codex otter2api skill is already up to date.');
+      for (const entry of installed) {
+        if (entry.backup) console.log('Skill backup: ' + entry.backup);
+      }
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
+    }
+  } else {
+    const path = join(home, '.gemini', 'config', 'mcp_config.json');
+    const antigravitySkillPath = join(home, '.gemini', 'config', 'skills', 'otter2api', 'SKILL.md');
+    const server = {
+      command: process.execPath,
+      args: [fileURLToPath(new URL('../src/mcp.mjs', import.meta.url))],
+    };
+    try {
+      const change = await addAntigravityServer(path, server);
+      console.log(change === null ? 'Antigravity already configured.' : 'Antigravity configured. Refresh the MCP server list.');
+      if (change?.backup) console.log('Backup: ' + change.backup);
+    } catch (error) {
+      console.error(error.message);
+      console.error('Manual setup: add this entry inside the existing mcpServers object.');
+      console.error(JSON.stringify({ otter2api: server }, null, 2));
+      process.exitCode = 1;
+    }
+    try {
+      const skillChange = await installSkillFile(skillSource, antigravitySkillPath);
+      console.log(skillChange === null ? 'Antigravity otter2api skill is already up to date.' : `Installed Antigravity skill at ${antigravitySkillPath}`);
+      if (skillChange?.backup) console.log('Skill backup: ' + skillChange.backup);
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
+    }
   }
 }

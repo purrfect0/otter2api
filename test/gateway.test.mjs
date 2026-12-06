@@ -12,11 +12,10 @@ import { createJobStore } from '../src/jobs.mjs';
 const apiToken = 'test-only-API';
 const workerToken = 'test-only-worker';
 const workerOrigin = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
-const doc = 'https://docs.google.com/document/d/test-doc-123/edit';
 const input = {
   model: 'otter',
   messages: [{ role: 'user', content: 'Quote the first line.' }],
-  google_docs: [doc],
+  context: 'Line 1: alpha',
 };
 
 async function start(t, options = {}) {
@@ -218,7 +217,7 @@ test('a local request dispatches to the browser and returns an OpenAI-shaped res
   const task = JSON.parse((await job)[0]);
   assert.equal(task.type, 'run');
   assert.match(task.prompt, /Quote the first line\./);
-  assert.ok(task.prompt.includes(doc));
+  assert.match(task.prompt, /Line 1: alpha/);
   const thread = 'https://otter.ai/otter-chat?threadUUID=fb271fd5-01ad-4af7-b685-323508540969';
   worker.send(JSON.stringify({ type: 'result', id: task.id, text: 'The first line.', thread_url: thread }));
   const response = await result;
@@ -238,14 +237,13 @@ test('an offline submission survives the request and returns a persisted answer 
     await rm(jobsDir, { recursive: true, force: true });
   });
   const gateway = await start(t, { jobsDir });
-  const source = 'https://drive.google.com/file/d/sample-text-123/view';
-  const queued = await gateway.submit({ prompt: 'Read this file.', drive_files: [source], request_id: 'smoke-test-1' });
+  const queued = await gateway.submit({ prompt: 'Read this file.', context: 'Snippet 1', request_id: 'smoke-test-1' });
   assert.equal(queued.status, 202);
   const task = await queued.json();
   assert.equal(task.status, 'queued');
   assert.equal(task.result, undefined);
 
-  const repeated = await gateway.submit({ prompt: 'Read this file.', drive_files: [source], request_id: 'smoke-test-1' });
+  const repeated = await gateway.submit({ prompt: 'Read this file.', context: 'Snippet 1', request_id: 'smoke-test-1' });
   assert.equal(repeated.status, 200);
   assert.equal((await repeated.json()).job_id, task.job_id);
   const conflict = await gateway.submit({ prompt: 'A different request.', request_id: 'smoke-test-1' });
@@ -261,7 +259,7 @@ test('an offline submission survives the request and returns a persisted answer 
   const run = await claimed;
   assert.equal(run.timeout_ms, 285_000);
   assert.match(run.prompt, /Read this file\./);
-  assert.ok(run.prompt.includes(source));
+  assert.match(run.prompt, /Snippet 1/);
   assert.equal((await gateway.status(task.job_id)).status, 'running');
 
   const url = 'https://otter.ai/otter-chat?threadUUID=fb271fd5-01ad-4af7-b685-323508540969';
@@ -269,7 +267,7 @@ test('an offline submission survives the request and returns a persisted answer 
   worker.send(JSON.stringify({ type: 'result', id: run.id, text: 'Answer to verify', thread_url: url }));
   const done = await waiting;
   assert.equal(done.status, 'ready_for_review');
-  assert.deepEqual(done.source_urls, [source]);
+  assert.deepEqual(done.source_urls, []);
   assert.deepEqual(done.result, { answer: 'Answer to verify', otter_thread_url: url });
   assert.equal(done.prompt, undefined);
 
@@ -338,11 +336,12 @@ test('only the paired browser extension can register as worker', async (t) => {
   assert.equal(health.browser_connected, false);
 });
 
-test('rejects unsupported inputs and non-Google attachment URLs before dispatch', async (t) => {
+test('rejects unsupported inputs including removed google_docs and drive_files before dispatch', async (t) => {
   const gateway = await start(t);
   for (const body of [
     { ...input, stream: true },
-    { ...input, google_docs: ['https://docs.google.com.example.com/document/d/test-doc-123/edit'] },
+    { ...input, google_docs: ['https://docs.google.com/document/d/test-doc-123/edit'] },
+    { ...input, drive_files: ['https://drive.google.com/file/d/sample-text-123/view'] },
     { ...input, messages: [{ role: 'user', content: 'a'.repeat(18_001) }] },
     { ...input, messages: [{ role: 'assistant', content: 'No user task.' }] },
   ]) {
@@ -350,6 +349,25 @@ test('rejects unsupported inputs and non-Google attachment URLs before dispatch'
     assert.equal(response.status, 400);
     assert.equal((await response.json()).error.code, 'invalid_request');
   }
+  for (const badJob of [
+    { prompt: 'Read doc', google_docs: ['https://docs.google.com/document/d/test-doc-123/edit'] },
+    { prompt: 'Read drive', drive_files: ['https://drive.google.com/file/d/sample-text-123/view'] },
+  ]) {
+    const response = await gateway.submit(badJob);
+    assert.equal(response.status, 400);
+    const payload = await response.json();
+    assert.equal(payload.error.code, 'invalid_request');
+    assert.match(payload.error.message, /removed in 0\.7\.0/i);
+  }
+  const removedCompletion = await gateway.complete({
+    model: 'otter',
+    messages: [{ role: 'user', content: 'Read doc' }],
+    google_docs: ['https://docs.google.com/document/d/test-doc-123/edit'],
+  });
+  assert.equal(removedCompletion.status, 400);
+  const removedPayload = await removedCompletion.json();
+  assert.equal(removedPayload.error.code, 'invalid_request');
+  assert.match(removedPayload.error.message, /removed in 0\.7\.0/i);
 });
 
 test('enforces the Otter message limit before queuing or dispatching', async (t) => {
@@ -360,7 +378,7 @@ test('enforces the Otter message limit before queuing or dispatching', async (t)
   const allowed = 'x'.repeat(10_000);
   for (const result of [
     await gateway.submit({ prompt: allowed + 'x' }),
-    await gateway.submit({ prompt: allowed, google_docs: [doc] }),
+    await gateway.submit({ prompt: allowed, context: 'More context' }),
     await gateway.complete({ messages: [{ role: 'user', content: allowed }], context: 'More context' }),
   ]) {
     assert.equal(result.status, 400);
@@ -398,13 +416,14 @@ test('rejects reasoning_effort input, loads legacy effort records, blocks unsubm
 
   const legacyId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
   const legacyUrl = 'https://otter.ai/otter-chat?threadUUID=fb271fd5-01ad-4af7-b685-323508540969';
+  const legacyDoc = 'https://docs.google.com/document/d/legacy-doc/edit';
   await writeFile(join(jobsDir, `${legacyId}.json`), JSON.stringify({
     version: 1,
     job_id: legacyId,
     created_ms: Date.now() - 1000,
     updated_ms: Date.now() - 500,
     order: 1,
-    source_urls: [],
+    source_urls: [legacyDoc],
     reasoning_effort: 'low',
     fingerprint: createHash('sha256').update('Legacy prompt').digest('hex'),
     status: 'ready_for_review',
@@ -413,7 +432,9 @@ test('rejects reasoning_effort input, loads legacy effort records, blocks unsubm
 
   const gateway = await start(t, { jobsDir });
   const worker = await connectWorker(gateway, true, true, true);
-  assert.equal((await gateway.status(legacyId)).status, 'ready_for_review');
+  const legacyStatus = await gateway.status(legacyId);
+  assert.equal(legacyStatus.status, 'ready_for_review');
+  assert.deepEqual(legacyStatus.source_urls, [legacyDoc]);
 
   for (const effort of ['low', 'max']) {
     const rejected = await gateway.submit({ prompt: 'Effort should be rejected', reasoning_effort: effort });

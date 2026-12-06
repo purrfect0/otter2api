@@ -39,12 +39,14 @@ test('the installed MCP launch command exposes otter_ask over stdio from a diffe
   assert.equal(reader.inputSchema.properties.job_id.type, 'string');
   assert.equal(reader.inputSchema.properties.thread_uuid.type, 'string');
   assert.deepEqual(tools[0].inputSchema.required, ['prompt']);
-  assert.equal(tools[0].inputSchema.properties.google_docs.type, 'array');
-  assert.equal(tools[0].inputSchema.properties.context.type, 'string');
-  assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.drive_files.type, 'array');
+  assert.equal(tools.find(tool => tool.name === 'otter_ask').inputSchema.properties.google_docs, undefined);
+  assert.equal(tools.find(tool => tool.name === 'otter_ask').inputSchema.properties.drive_files, undefined);
+  assert.equal(tools.find(tool => tool.name === 'otter_ask').inputSchema.properties.context.type, 'string');
+  assert.equal(tools.find(tool => tool.name === 'otter_ask').inputSchema.properties.files.type, 'array');
+  assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.google_docs, undefined);
+  assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.drive_files, undefined);
   assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.files.type, 'array');
   assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.conversation_key.type, 'string');
-  assert.equal(tools.find(tool => tool.name === 'otter_ask').inputSchema.properties.files.type, 'array');
   assert.deepEqual(tools.find(tool => tool.name === 'otter_status').inputSchema.required, ['job_id']);
 
   const exited = once(child, 'exit');

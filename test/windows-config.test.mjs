@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { addAntigravityServer } from '../scripts/connect-antigravity.mjs';
+import { addAntigravityServer, installSkillFile } from '../scripts/connect-antigravity.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -108,6 +108,24 @@ test('preserves both invalid Antigravity config and existing custom Otter2API en
   await writeFile(path, custom);
   await assert.rejects(addAntigravityServer(path, server), /already exists/i);
   assert.equal(await readFile(path, 'utf8'), custom);
+});
+
+test('installSkillFile installs skill atomically, skips byte-identical repeats, and backs up modified files', async t => {
+  const dir = await configFixture(t);
+  const src = join(dir, 'source-SKILL.md');
+  const dest = join(dir, 'nested', 'skills', 'otter2api', 'SKILL.md');
+  await writeFile(src, '# Skill v0.7.0\n', 'utf8');
+
+  const first = await installSkillFile(src, dest);
+  assert.deepEqual(first, {});
+  assert.equal(await readFile(dest, 'utf8'), '# Skill v0.7.0\n');
+  assert.equal(await installSkillFile(src, dest), null);
+
+  await writeFile(src, '# Skill v0.7.1\n', 'utf8');
+  const updated = await installSkillFile(src, dest);
+  assert.ok(updated?.backup);
+  assert.equal(await readFile(dest, 'utf8'), '# Skill v0.7.1\n');
+  assert.equal(await readFile(updated.backup, 'utf8'), '# Skill v0.7.0\n');
 });
 
 test('public release allowlist excludes runtime secrets, personal links, and local experiments', async () => {

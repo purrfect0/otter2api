@@ -16,16 +16,14 @@ serveStdio(() => {
   const server = new McpServer({ name: 'otter2api', version: VERSION });
   server.registerTool('otter_ask', {
     title: 'Ask Otter AI',
-    description: 'Delegate a task to the signed-in Otter AI Chat and return its answer. The prompt, supplied context, and optional attached local files (up to 10 PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD files, <=25 MiB each) are sent to Otter. Pass accessible Google Docs URLs when the task uses documents.',
+    description: 'Delegate a task to the signed-in Otter AI Chat and return its answer. Sends the prompt, optional text context, and optional attached local files (up to 10 PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD files, <=25 MiB each / 100 MiB total) to Otter.',
     inputSchema: taskSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, async ({ prompt, google_docs, drive_files, files, context }, ctx) => {
+  }, async ({ prompt, files, context }, ctx) => {
     try {
       const completion = await apiRequest('/v1/chat/completions', {
         model: MODEL,
         messages: [{ role: 'user', content: prompt }],
-        google_docs,
-        drive_files,
         files,
         context,
       }, ctx.mcpReq.signal);
@@ -39,7 +37,7 @@ serveStdio(() => {
 
   server.registerTool('otter_submit', {
     title: 'Submit an Otter task',
-    description: 'Queue a task in Otter2API and return its job ID. Up to 4 independent conversations run in parallel; turns sharing a conversation_key serialize automatically without blocking other agents. Use a stable conversation_key in agent:project format for all turns in a shared project chat, or omit it for an isolated chat. Supply accessible source links or up to 10 absolute local file paths via files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each, 100 MiB total — ideal for screenshots and big diffs). Use a different request_id for each logical task and reuse it only to retry that exact submission. Follow that job with otter_status. A background job can run for up to 15 minutes (up to 7 minutes without visible DOM changes while actively streaming, otherwise 3 minutes) plus a final check.',
+    description: 'Queue a task in Otter2API and return its job ID. Up to 4 independent conversations run in parallel; turns sharing a conversation_key serialize automatically without blocking other agents. Use a stable conversation_key in agent:project format for all turns in a shared project chat, or omit it for an isolated chat. Attach up to 10 absolute local file paths via files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each, 100 MiB total — ideal for screenshots and big diffs). Use a different request_id for each logical task and reuse it only to retry that exact submission. Follow that job with otter_status. A background job can run for up to 15 minutes (up to 7 minutes without visible DOM changes while actively streaming, otherwise 3 minutes) plus a final check.',
     inputSchema: submitSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async (submission, ctx) => {

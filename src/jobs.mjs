@@ -55,7 +55,7 @@ const storedBase = {
   query_message_uuid: uuidString.optional(),
   conversation_key: conversationKeySchema.optional(),
   otter_thread_url: storedThread.optional(),
-  source_urls: z.array(z.string().max(800)).max(8),
+  source_urls: z.array(z.string().max(800)).max(8).optional(),
   attachments: z.array(attachmentRecord).max(MAX_UPLOAD_FILES).optional(),
   upload_stage_id: z.string().regex(/^[a-zA-Z0-9._-]{1,120}$/).optional(),
   request_id: z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/).optional(),
@@ -86,7 +86,7 @@ function basePublicStatus(job) {
   return {
     job_id: job.job_id,
     status: job.status,
-    source_urls: job.source_urls,
+    source_urls: job.source_urls ?? [],
     ...(job.attachments?.length ? {
       attachments: job.attachments.map(({ name, mime, size }) => ({ name, mime, size })),
     } : {}),
@@ -308,7 +308,7 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
       evictTerminal(maxStored - 1);
       if (records.size >= maxStored) throw new GatewayError(429, 'queue_full', 'The job store is full.');
       const created = now();
-      const job = { ...storable, version: 1, fingerprint, job_id: randomUUID(), status: 'queued', order: ++sequence, created_ms: created, updated_ms: created };
+      const job = { ...storable, source_urls: storable.source_urls ?? [], version: 1, fingerprint, job_id: randomUUID(), status: 'queued', order: ++sequence, created_ms: created, updated_ms: created };
       persist(job);
       if (job.request_id) requests.set(job.request_id, job.job_id);
       return { job: publicStatus(job), created: true };

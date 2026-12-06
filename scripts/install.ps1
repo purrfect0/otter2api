@@ -208,6 +208,12 @@ try {
                 Write-Warning 'Could not configure Codex. Check the existing MCP settings.'
                 Show-CodexConfig $node $server
             }
+            try {
+                & $node 'scripts/connect-antigravity.mjs' --codex-skill
+                if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not install the otter2api skill for Codex.' }
+            } catch {
+                Write-Warning 'Could not install the otter2api skill for Codex.'
+            }
         }
         if ($selection -in '2', '3') {
             & $node 'scripts/connect-antigravity.mjs'
@@ -236,7 +242,7 @@ try {
         Ensure-HeadlessBrowser $node
         $profileDir = Join-Path $runtime 'otter-browser-profile'
         if ($Login -or !(Test-Path -LiteralPath $profileDir -PathType Container)) {
-            Write-Host 'Opening Chromium for Otter sign-in. Sign in to Otter, check that Work mode is available, then close that window.'
+            Write-Host 'Opening Chromium for Otter sign-in. Sign in to Otter, check that Work mode is available (on a brand-new account without chat history, send one quick Work message if needed), then close that window.'
             & $node 'src/browser.mjs' login
             if ($LASTEXITCODE -ne 0) { throw 'Otter sign-in window exited with an error.' }
             if ($Login) {

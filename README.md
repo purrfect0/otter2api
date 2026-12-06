@@ -13,7 +13,7 @@
 ### Windows
 
 1. [Скачайте ZIP](https://github.com/purrfect0/otter2api/archive/refs/heads/main.zip), распакуйте его и дважды нажмите `Install.cmd`. Скрипт использует Node.js 22.1+ с npm, если он уже доступен. Иначе он скачает [Node.js 24 LTS](https://nodejs.org/en/blog/release/v24.23.0) для x64 или ARM64, проверит SHA‑256 и распакует его в `.runtime`. Права администратора не нужны.
-2. Выберите `1` для Codex, `2` для Antigravity или `3` для обоих. Откройте новый чат в Codex или обновите список MCP в Antigravity. Если у агента уже есть запись `otter2api` с другим путём, проверьте её по [ручной инструкции](#подключение-агента).
+2. Выберите `1` для Codex, `2` для Antigravity или `3` для обоих — установщик автоматически пропишет MCP `otter2api` и скопирует навык `.agents/skills/otter2api/SKILL.md` в домашний профиль агента. Откройте новый чат в Codex или обновите список MCP в Antigravity. Если у агента уже есть запись `otter2api` с другим путём, проверьте её по [ручной инструкции](#подключение-агента).
 3. Выберите способ запуска браузера:
    - **Обычный браузер:** войдите в [Otter](https://otter.ai/), в том же профиле откройте `chrome://extensions`, включите **Режим разработчика**, нажмите **Загрузить распакованное расширение** и вставьте скопированный установщиком путь `.runtime\extension`. В следующий раз запускайте `Start.cmd`. [Инструкция Chromium](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
    - **Без окна и вкладок (headless):** закройте окно `Install.cmd` и запустите `Start-Headless.cmd`. Подробности — ниже.
@@ -26,7 +26,7 @@
 
 1. После `Install.cmd` закрой окно шлюза (или оставь его открытым) и запусти `Start-Headless.cmd`.
 2. На первом запуске скрипт при необходимости скачает Chromium через Playwright, затем откроет окно входа в Otter.
-3. Войди в свой аккаунт Otter и убедись, что на странице нового диалога открывается режим **Work**. Если вход через Google отклоняется в этом Chromium, войди по email и паролю Otter. Если пароля ещё нет, добавь его по email аккаунта. [Как добавить пароль в Otter](https://help.otter.ai/hc/en-us/articles/360047845154-Change-or-reset-your-password)
+3. Войди в свой аккаунт Otter и убедись, что на странице нового диалога открывается режим **Work** (если аккаунт совсем новый без истории чатов, отправь один любой короткий вопрос в режиме Work). Если вход через Google отклоняется в этом Chromium, войди по email и паролю Otter. Если пароля ещё нет, добавь его по email аккаунта. [Как добавить пароль в Otter](https://help.otter.ai/hc/en-us/articles/360047845154-Change-or-reset-your-password)
 4. Закрой окно входа. Если ранее расширение **Otter2API** было загружено в обычный браузер, отключи его в `chrome://extensions`, потому что шлюз принимает одно подключение worker.
 5. Дальше шлюз и фоновый Chromium работают в окне `Start-Headless.cmd` — держи его открытым. Проверить связь из другого терминала можно командой `npm.cmd run ask -- --status` (`"browser_connected":true` и `"browser_work_ready":true`).
 
@@ -91,7 +91,7 @@ codex mcp add otter2api -- "$node" "$server"
 
 - [docs/OTTER-PERSONA.txt](docs/OTTER-PERSONA.txt) — системная инструкция для Otter (**Your persona → Edit** на сайте Otter).
 - [docs/AGENT-PROMPT.txt](docs/AGENT-PROMPT.txt) — готовый промпт для запуска задачи у агента с подключённым MCP `otter2api`.
-- [.agents/skills/otter2api/SKILL.md](.agents/skills/otter2api/SKILL.md) — навык `otter2api` для Antigravity и совместимых агентов (можно скопировать папку `.agents/skills/otter2api` в нужный проект или в `~/.gemini/config/skills/otter2api`).
+- [.agents/skills/otter2api/SKILL.md](.agents/skills/otter2api/SKILL.md) — навык `otter2api` для Antigravity и Codex (`Install.cmd` ставит его автоматически в `~/.gemini/config/skills/otter2api`, `~/.agents/skills/otter2api` и `~/.codex/skills/otter2api`; если в отдельном проекте лежит локальная копия `.agents/skills/otter2api/SKILL.md`, обновите её до v0.7.0). В v0.7.0 параметры `google_docs` и `drive_files` удалены — для любых вложений используйте `files` (а в CLI `npm run ask` — относительные или абсолютные пути в `--file`).
 
 ## Первое задание
 
@@ -106,7 +106,7 @@ codex mcp add otter2api -- "$node" "$server"
 
 Для нового задания используйте новый `request_id`. Повтор с тем же идентификатором и входными данными возвращает прежнее задание. Без `conversation_key` создаётся отдельный чат Work.
 
-Короткие материалы передавайте в `context`, скриншоты или большие диффы/файлы — в массиве `files` (абсолютные пути к локальным файлам: до **10** штук на сообщение, до **25 МБ** на файл и **100 МБ** суммарно; поддерживаются `png`, `jpg`, `jpeg`, `webp`, `pdf`, `docx`, `pptx`, `xlsx`, `csv`, `txt`, `md` — при необходимости список разрешённых директорий ограничивается переменной среды `OTTER2API_UPLOAD_ROOTS`. На Windows POSIX-режимы `0o600`/`0o700` не ограничивают NTFS ACL, поэтому устанавливайте Otter2API внутри профиля пользователя; формат записей задач v0.6 с `attachments`/`uploading_files` не читается старой версией v0.5 при откате). Для облачных материалов укажите ссылки в `google_docs` или `drive_files` и проверьте, что у аккаунта Otter есть к ним доступ. Текстовая часть (`prompt` + `context` + ссылки) ограничена 10 000 единиц UTF‑16.
+Короткие материалы передавайте в `context`, скриншоты или большие диффы/файлы — в массиве `files` (абсолютные пути к локальным файлам: до **10** штук на сообщение, до **25 МБ** на файл и **100 МБ** суммарно; поддерживаются `png`, `jpg`, `jpeg`, `webp`, `pdf`, `docx`, `pptx`, `xlsx`, `csv`, `txt`, `md` — при необходимости список разрешённых директорий ограничивается переменной среды `OTTER2API_UPLOAD_ROOTS`, а в CLI доступна команда `npm.cmd run ask -- "Вопрос" --file "путь"`). На Windows POSIX-режимы `0o600`/`0o700` не ограничивают NTFS ACL, поэтому устанавливайте Otter2API внутри профиля пользователя; формат записей задач v0.6/v0.7 с `attachments`/`uploading_files` не читается старой версией v0.5 при откате, а при откате на v0.6 существующие задачи совместимы. Текстовая часть (`prompt` + `context`) ограничена 10 000 единицами UTF‑16.
 
 ## Если что-то не работает
 
@@ -123,6 +123,7 @@ codex mcp add otter2api -- "$node" "$server"
 | `otter_thread_generating` / `otter_thread_busy` | Otter ещё генерирует ответ в этом чате. Проверь `otter_fetch_thread` чуть позже вместо повторного `otter_submit`. |
 | `otter_remote_error` | Сам Otter завершил ход с ошибкой (`is_error`). Открой чат по ссылке или отправь задание заново. |
 | `otter_timeout` или `otter_idle_timeout` | Проверь `submitted` в статусе: если `true`, вызови `otter_fetch_thread` по `job_id` перед повторной отправкой. |
+| `invalid_request` или `otter_prompt_too_long` | Проверь lowercase-формат `conversation_key` (`agent:project`) и валидность локальных путей в `files`; длинный текст вынеси в `.md`/`.txt` файл и передай через `files`. |
 
 ## Для разработки
 
@@ -132,6 +133,6 @@ codex mcp add otter2api -- "$node" "$server"
 - `extension/worker.js` управляет вкладками. `extension/otter.js` выбирает Work, вводит задание и считывает готовый ответ.
 - `npm.cmd test` запускает тесты. `npm.cmd audit --omit=dev` проверяет зависимости.
 
-Шлюз слушает только локальный адрес. Команда `setup` создаёт ключи подключения для этой установки, а очередь, профиль и результаты хранятся в `.runtime`. Эта папка исключена из Git. В Otter передаются текст задания, явно переданный контекст и ссылки.
+Шлюз слушает только локальный адрес. Команда `setup` создаёт ключи подключения для этой установки, а очередь, профиль и результаты хранятся в `.runtime`. Эта папка исключена из Git. В Otter передаются текст задания, явно переданный контекст и локальные файлы из `files`.
 
 Otter2API — независимый проект. Он использует веб-интерфейс Otter Work, поэтому доступ к функциям зависит от аккаунта и изменений на сайте.
