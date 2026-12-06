@@ -1,6 +1,7 @@
 export const LEGACY_JOB_TIMEOUT_MS = 285_000;
 export const JOB_TIMEOUT_MS = 900_000;
 export const THREAD_READ_TIMEOUT_MS = 45_000;
+export const MAX_CONCURRENT_JOBS = 4;
 export const JOB_PHASES = [
   'opening_chat', 'preparing_message', 'waiting_for_response', 'generating', 'reading_response', 'final_check',
 ];

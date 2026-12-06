@@ -42,6 +42,9 @@ export async function launchOtterBrowser({
     options.args = [
       '--disable-extensions-except=' + extensionDir,
       '--load-extension=' + extensionDir,
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
     ];
     let profileLocked = false;
     try {

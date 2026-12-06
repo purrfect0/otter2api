@@ -7,8 +7,8 @@ import {
   conversationKeySchema, GatewayError, jobIdSchema, jobPhaseSchema, MAX_ANSWER, MAX_PROMPT, threadUrl, validUuid,
 } from './contract.mjs';
 
-const MAX_PENDING = 16;
-const MAX_STORED = 256;
+const MAX_PENDING = 64;
+const MAX_STORED = 1024;
 const MAX_WAITERS = 64;
 const QUEUED_TTL = 60 * 60_000;
 const TERMINAL_TTL = 7 * 24 * 60 * 60_000;
@@ -59,8 +59,9 @@ const storedRecord = z.discriminatedUnion('status', [
 ]);
 
 const terminal = job => job.status === 'ready_for_review' || job.status === 'failed';
+const laneOf = job => job.conversation_key ?? '__anonymous__';
 
-function publicStatus(job) {
+function basePublicStatus(job) {
   const url = job.otter_thread_url ?? job.result?.otter_thread_url;
   return {
     job_id: job.job_id,
@@ -80,12 +81,14 @@ function publicStatus(job) {
   };
 }
 
-export function createJobStore(directory, { now = Date.now } = {}) {
+export function createJobStore(directory, { now = Date.now, maxPending = MAX_PENDING, maxStored = MAX_STORED } = {}) {
   const records = new Map();
   const requests = new Map();
+  const lastDispatched = new Map();
   const completions = new EventEmitter().setMaxListeners(0);
   let waiters = 0;
   let sequence = 0;
+  let dispatchSequence = 0;
 
   const file = id => join(directory, `${id}.json`);
   const conversations = join(directory, 'conversations', 'work');
@@ -122,17 +125,96 @@ export function createJobStore(directory, { now = Date.now } = {}) {
     persist({ ...metadata, ...outcome, updated_ms: now() });
   }
 
+  function removeRecordFile(victim) {
+    try {
+      unlinkSync(file(victim.job_id));
+    } catch (error) {
+      if (error.code === 'EBUSY' || error.code === 'EPERM' || error.code === 'EACCES') return false;
+      if (error.code !== 'ENOENT') throw error;
+    }
+    records.delete(victim.job_id);
+    if (victim.request_id) requests.delete(victim.request_id);
+    return true;
+  }
+
+  function evictTerminal(limit) {
+    if (records.size <= limit) return;
+    const victims = [...records.values()]
+      .filter(terminal)
+      .sort((a, b) => (a.updated_ms - b.updated_ms) || (a.order - b.order));
+    for (const victim of victims) {
+      if (records.size <= limit) break;
+      removeRecordFile(victim);
+    }
+  }
+
   function maintain() {
     const timestamp = now();
     for (const job of records.values()) {
       if (job.status === 'queued' && timestamp - job.created_ms >= QUEUED_TTL) {
         fail(job, { code: 'queue_expired', message: 'Otter did not start this task within one hour.' });
       } else if (terminal(job) && timestamp - job.updated_ms >= TERMINAL_TTL) {
-        unlinkSync(file(job.job_id));
-        records.delete(job.job_id);
-        if (job.request_id) requests.delete(job.request_id);
+        removeRecordFile(job);
       }
     }
+    evictTerminal(maxStored);
+  }
+
+  function scheduleSnapshot(checkSavedThreads = false) {
+    const running = [];
+    const queued = [];
+    for (const item of records.values()) {
+      if (item.status === 'running') running.push(item);
+      else if (item.status === 'queued') queued.push(item);
+    }
+    const busyConversations = new Set();
+    const busyThreads = new Set();
+    const runningByLane = new Map();
+    for (const item of running) {
+      if (item.conversation_key) busyConversations.add(item.conversation_key);
+      if (item.otter_thread_url) busyThreads.add(item.otter_thread_url);
+      const lane = laneOf(item);
+      runningByLane.set(lane, (runningByLane.get(lane) ?? 0) + 1);
+    }
+    const threadCache = new Map();
+    const resolvedThread = item => {
+      if (!checkSavedThreads || !item.conversation_key) return item.otter_thread_url;
+      if (!threadCache.has(item.conversation_key)) {
+        threadCache.set(item.conversation_key, savedThread(item.conversation_key));
+      }
+      return threadCache.get(item.conversation_key);
+    };
+    const isBlocked = item =>
+      Boolean((item.conversation_key && busyConversations.has(item.conversation_key)) ||
+        (resolvedThread(item) && busyThreads.has(resolvedThread(item))));
+
+    const compareFair = (a, b) => {
+      const laneA = laneOf(a);
+      const laneB = laneOf(b);
+      const runDiff = (runningByLane.get(laneA) ?? 0) - (runningByLane.get(laneB) ?? 0);
+      if (runDiff !== 0) return runDiff;
+      const dispDiff = (lastDispatched.get(laneA) ?? 0) - (lastDispatched.get(laneB) ?? 0);
+      if (dispDiff !== 0) return dispDiff;
+      return a.order - b.order;
+    };
+
+    const eligible = queued.filter(item => !isBlocked(item)).sort(compareFair);
+    const blocked = queued.filter(item => isBlocked(item)).sort((a, b) => a.order - b.order);
+    return { runningCount: running.length, eligible, blocked, isBlocked, resolvedThread };
+  }
+
+  function publicStatus(job) {
+    const base = basePublicStatus(job);
+    if (job.status !== 'queued') return base;
+    const snap = scheduleSnapshot(false);
+    const ordered = [...snap.eligible, ...snap.blocked];
+    const index = ordered.findIndex(item => item.job_id === job.job_id);
+    return {
+      ...base,
+      queue_position: index >= 0 ? index + 1 : 1,
+      running_jobs: snap.runningCount,
+      ...(snap.isBlocked(job) ? { blocked_by_conversation: true } : {}),
+    };
   }
 
   function fail(job, error) {
@@ -172,6 +254,8 @@ export function createJobStore(directory, { now = Date.now } = {}) {
   return {
     maintain,
     queuedCount: () => [...records.values()].filter(job => job.status === 'queued').length,
+    runningCount: () => [...records.values()].filter(job => job.status === 'running').length,
+    storedCount: () => records.size,
     submit(data) {
       maintain();
       const fingerprint = hash(data.prompt);
@@ -184,7 +268,9 @@ export function createJobStore(directory, { now = Date.now } = {}) {
         return { job: publicStatus(job), created: false };
       }
       const pending = [...records.values()].filter(job => !terminal(job)).length;
-      if (pending >= MAX_PENDING || records.size >= MAX_STORED) throw new GatewayError(429, 'queue_full', 'The job store is full.');
+      if (pending >= maxPending) throw new GatewayError(429, 'queue_full', 'The job queue is full.');
+      evictTerminal(maxStored - 1);
+      if (records.size >= maxStored) throw new GatewayError(429, 'queue_full', 'The job store is full.');
       const created = now();
       const job = { ...data, version: 1, fingerprint, job_id: randomUUID(), status: 'queued', order: ++sequence, created_ms: created, updated_ms: created };
       persist(job);
@@ -193,11 +279,18 @@ export function createJobStore(directory, { now = Date.now } = {}) {
     },
     takeNext() {
       maintain();
-      const queued = [...records.values()].filter(job => job.status === 'queued');
-      const next = queued.sort((first, second) => first.order - second.order)[0];
+      const snap = scheduleSnapshot(true);
+      const next = snap.eligible[0];
       if (!next) return null;
+      lastDispatched.set(laneOf(next), ++dispatchSequence);
       const started = now();
-      const running = { ...next, status: 'running', started_ms: started, updated_ms: started, otter_thread_url: savedThread(next.conversation_key) };
+      const running = {
+        ...next,
+        status: 'running',
+        started_ms: started,
+        updated_ms: started,
+        otter_thread_url: snap.resolvedThread(next),
+      };
       persist(running);
       return running;
     },

@@ -31,7 +31,7 @@ export async function apiRequest(path, body, clientSignal, query) {
   const endpoint = new URL(`http://127.0.0.1:${port}`);
   endpoint.pathname = path;
   if (query) endpoint.search = new URLSearchParams(query).toString();
-  const signal = AbortSignal.any([AbortSignal.timeout(115_000), ...(clientSignal ? [clientSignal] : [])]);
+  const signal = AbortSignal.any([AbortSignal.timeout(255_000), ...(clientSignal ? [clientSignal] : [])]);
   let response;
   try {
     response = await fetch(endpoint, {

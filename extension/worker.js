@@ -1,13 +1,31 @@
-import { JOB_TIMEOUT_MS, threadUrl, validUuid } from './chat-contract.js';
+import { JOB_TIMEOUT_MS, MAX_CONCURRENT_JOBS, threadUrl, validUuid } from './chat-contract.js';
 import { monitorResponse } from './browser-run.js';
 import { readOtterRun, runInOtter } from './otter.js';
 import * as pairing from './pairing.js';
 
 const CHAT = 'https://otter.ai/otter-chat';
 const activeReads = new Map();
+const activeJobs = new Map();
+let submitChain = Promise.resolve();
 let connection;
-let activeJob;
 let retry;
+
+function withSubmitGate(job, fn) {
+  const previous = submitChain;
+  let release;
+  submitChain = new Promise(resolve => { release = resolve; });
+  return previous.then(async () => {
+    if (job.cancelled) {
+      release();
+      return null;
+    }
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  });
+}
 
 async function sha256Hex(value) {
   if (typeof value !== 'string' || !globalThis.crypto?.subtle) return null;
@@ -86,6 +104,7 @@ async function removeTab(tabId) {
 
 function cancel(job) {
   job.cancelled = true;
+  activeJobs.delete(job.id);
   job.stopWaiting?.();
 }
 
@@ -98,8 +117,9 @@ function announceThread(job, url) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, { url }) => {
-  const job = activeJob;
-  if (job?.submitted && job.tabId === tabId) announceThread(job, url);
+  for (const job of activeJobs.values()) {
+    if (job.submitted && job.tabId === tabId) announceThread(job, url);
+  }
 });
 
 async function otterLoaded(job) {
@@ -127,7 +147,7 @@ async function otterLoaded(job) {
 async function execute(socket, message) {
   const { id, prompt, timeout_ms, thread_url, query_message_uuid: queryMessageUuid, prompt_sha256: promptSha256 } = message;
   const readOnly = message.type === 'fetch_thread';
-  if (activeJob) {
+  if (activeJobs.size >= MAX_CONCURRENT_JOBS || activeJobs.has(id)) {
     send(socket, { type: 'error', id, code: 'browser_busy' });
     return;
   }
@@ -148,7 +168,7 @@ async function execute(socket, message) {
     return;
   }
   const job = { id, socket, requestedThread, deadline: Date.now() + timeout_ms, cancelled: false };
-  activeJob = job;
+  activeJobs.set(id, job);
   let reply;
   let sentSubmitted = false;
   let sentQueryUuid = null;
@@ -163,29 +183,42 @@ async function execute(socket, message) {
       send(socket, { type: 'submitted', id, ...(clean ? { query_message_uuid: clean } : {}) });
     }
   };
+  const stopped = new Promise(resolve => { job.stopWaiting = resolve; });
+  const inject = async (func, args) => {
+    const frames = await Promise.race([chrome.scripting.executeScript({
+      target: { tabId: job.tabId }, injectImmediately: true, func, args,
+    }), stopped]);
+    return frames?.[0]?.result;
+  };
   try {
     report('opening_chat');
-    const tab = await chrome.tabs.create({ url: requestedThread ?? CHAT, active: pairing.activateTabs === true });
-    job.tabId = tab.id;
-    if (job.cancelled) return;
-    const error = await otterLoaded(job);
-    if (job.cancelled) return;
-    if (error) {
-      reply = { type: 'error', id, code: error };
-    } else {
+    const openAndSubmit = async () => {
+      const tab = await chrome.tabs.create({ url: requestedThread ?? CHAT, active: pairing.activateTabs === true });
+      job.tabId = tab.id;
+      if (job.cancelled) return { cancelled: true };
+      const error = await Promise.race([otterLoaded(job), stopped.then(() => 'cancelled')]);
+      if (job.cancelled || error === 'cancelled') return { cancelled: true };
+      if (error) return { error };
       job.thread = requestedThread ?? undefined;
-      const stopped = new Promise(resolve => { job.stopWaiting = resolve; });
-      const inject = async (func, args) => {
-        const frames = await Promise.race([chrome.scripting.executeScript({
-          target: { tabId: job.tabId }, injectImmediately: true, func, args,
-        }), stopped]);
-        return frames?.[0]?.result;
-      };
+      if (!readOnly && pairing.activateTabs === true) {
+        await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
+      }
       report('preparing_message');
       const runOptions = readOnly && (queryMessageUuid || promptSha256)
         ? { ...(queryMessageUuid ? { queryMessageUuid } : {}), ...(promptSha256 ? { promptSha256 } : {}) }
         : null;
-      let result = await inject(runInOtter, [readOnly ? null : prompt, job.deadline, requestedThread, id, runOptions]);
+      const submitResult = await inject(runInOtter, [readOnly ? null : prompt, job.deadline, requestedThread, id, runOptions]);
+      return { result: submitResult };
+    };
+
+    const stage = readOnly
+      ? await openAndSubmit()
+      : await Promise.race([withSubmitGate(job, openAndSubmit), stopped.then(() => ({ cancelled: true }))]);
+    if (job.cancelled || stage?.cancelled) return;
+    if (stage?.error) {
+      reply = { type: 'error', id, code: stage.error };
+    } else {
+      let result = stage?.result;
       if (result?.submitted && !job.cancelled) {
         job.submitted = true;
         notifySubmitted(result.query_message_uuid);
@@ -216,6 +249,7 @@ async function execute(socket, message) {
   } catch {
     reply = { type: 'error', id, code: 'otter_interface' };
   } finally {
+    activeJobs.delete(id);
     const closeFailure = [
       'otter_thread_unavailable',
       'otter_thread_empty',
@@ -227,8 +261,7 @@ async function execute(socket, message) {
     if (pairing.activateTabs === true || readOnly || !job.thread || closeFailure || (!job.cancelled && reply?.type === 'result')) {
       await removeTab(job.tabId);
     }
-    activeJob = undefined;
-    if (connection !== socket) connect();
+    if (activeJobs.size === 0 && connection !== socket) connect();
   }
   if (!job.cancelled) send(socket, reply);
 }
@@ -301,7 +334,7 @@ async function handleFetchThread(socket, message) {
   }
 
   if (fallback) {
-    if (!activeJob) {
+    if (activeJobs.size === 0) {
       await execute(socket, message);
     } else {
       send(socket, { type: 'error', id, code: 'otter_thread_unavailable' });
@@ -310,7 +343,7 @@ async function handleFetchThread(socket, message) {
 }
 
 function connect() {
-  if (activeJob || (connection && connection.readyState <= WebSocket.OPEN)) return;
+  if (activeJobs.size > 0 || (connection && connection.readyState <= WebSocket.OPEN)) return;
   clearTimeout(retry);
   const socket = new WebSocket(pairing.endpoint);
   connection = socket;
@@ -323,6 +356,7 @@ function connect() {
       type: 'hello',
       token: pairing.token,
       max_timeout_ms: JOB_TIMEOUT_MS,
+      max_concurrency: MAX_CONCURRENT_JOBS,
       supports_threads: true,
       supports_progress: true,
       supports_work: true,
@@ -331,7 +365,7 @@ function connect() {
     heartbeat = setInterval(() => {
       if (Date.now() - lastResponse > 35_000) socket.close();
       else send(socket, { type: 'ping' });
-    }, 15_000);
+    }, 10_000);
   };
   socket.onmessage = ({ data }) => {
     let message;
@@ -344,7 +378,8 @@ function connect() {
     if (paired && message?.type === 'run') void execute(socket, message);
     if (paired && message?.type === 'fetch_thread') void handleFetchThread(socket, message);
     if (paired && message?.type === 'cancel') {
-      if (activeJob?.id === message.id) cancel(activeJob);
+      const target = activeJobs.get(message.id);
+      if (target) cancel(target);
       activeReads.get(message.id)?.abort();
     }
   };
@@ -352,7 +387,7 @@ function connect() {
   socket.onclose = () => {
     clearInterval(heartbeat);
     if (connection !== socket) return;
-    if (activeJob) cancel(activeJob);
+    for (const job of activeJobs.values()) cancel(job);
     for (const controller of activeReads.values()) controller.abort();
     activeReads.clear();
     connection = undefined;

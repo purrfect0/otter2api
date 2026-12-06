@@ -1,7 +1,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { JOB_TIMEOUT_MS, LEGACY_JOB_TIMEOUT_MS, THREAD_READ_TIMEOUT_MS } from '../extension/chat-contract.js';
+import { JOB_TIMEOUT_MS, LEGACY_JOB_TIMEOUT_MS, MAX_CONCURRENT_JOBS, THREAD_READ_TIMEOUT_MS } from '../extension/chat-contract.js';
 import {
   assertOtterPromptLength, buildPrompt, fetchThreadSchema, GatewayError, jobPhaseSchema,
   MAX_ANSWER, MODEL, prepareSubmission, statusInputSchema, threadUrl, validUuid, VERSION,
@@ -87,20 +87,22 @@ async function readBody(req) {
 }
 
 export function createGateway({
-  apiToken, workerToken, workerOrigin, timeoutMs = 105_000, jobTimeoutMs = JOB_TIMEOUT_MS, ackTimeoutMs = 20_000, jobsDir, onJobError = () => {},
+  apiToken, workerToken, workerOrigin, timeoutMs = 240_000, jobTimeoutMs = JOB_TIMEOUT_MS, ackTimeoutMs = 20_000, jobsDir, onJobError = () => {},
 }) {
   const MAX_CONCURRENT_READS = 8;
   const wsServer = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
+  const activeRuns = new Map();
+  const dispatchTasks = new Set();
   const pendingReads = new Map();
   let worker = null;
   let workerSupportsThreads = false;
   let workerSupportsProgress = false;
   let workerSupportsWork = false;
   let workerSupportsConcurrentReads = false;
+  let workerMaxConcurrency = 1;
   let workerMaxTimeoutMs = LEGACY_JOB_TIMEOUT_MS;
-  let job = null;
+  let lastWorkerActivityMs = 0;
   let jobs;
-  let dispatching;
   let maintenance;
   let storeFailed = false;
   let closing = false;
@@ -126,36 +128,39 @@ export function createGateway({
   }
 
   function pump() {
-    if (closing || !jobs || storeFailed || dispatching || job || worker?.readyState !== WebSocket.OPEN) return;
-    let next;
-    try { next = jobs.takeNext(); } catch { reportStoreError(); return; }
-    if (!next) return;
+    if (closing || !jobs || storeFailed || worker?.readyState !== WebSocket.OPEN) return;
+    while (activeRuns.size < workerMaxConcurrency) {
+      let next;
+      try { next = jobs.takeNext(); } catch { reportStoreError(); return; }
+      if (!next) return;
 
-    dispatching = (async () => {
-      let result;
-      try {
-        assertOtterPromptLength(next.prompt);
-        if (next.conversation_key && !workerSupportsThreads) throw failure('browser_upgrade_required');
-        result = await run(next.prompt, new AbortController().signal, {
-          jobId: next.job_id,
-          deadlineMs: Math.min(jobTimeoutMs, workerMaxTimeoutMs),
-          thread: next.otter_thread_url,
-          onThread: url => jobs.linkThread(next.job_id, url),
-          onProgress: phase => jobs.reportProgress(next.job_id, phase),
-          onSubmitted: queryUuid => jobs.markSubmitted(next.job_id, queryUuid),
-        });
-        if (!result.url) throw failure('otter_thread_url');
-      } catch (error) {
-        const detail = error instanceof GatewayError ? error : failure('otter_answer');
-        jobs.fail(next, { code: detail.code, message: detail.message });
-        return;
-      }
-      if (result.queryUuid) jobs.markSubmitted(next.job_id, result.queryUuid);
-      jobs.complete(next, { answer: result.content, otter_thread_url: result.url });
-    })().catch(reportStoreError).finally(() => {
-      dispatching = undefined;
-      pump();
-    });
+      const task = (async () => {
+        let result;
+        try {
+          assertOtterPromptLength(next.prompt);
+          if (next.conversation_key && !workerSupportsThreads) throw failure('browser_upgrade_required');
+          result = await run(next.prompt, new AbortController().signal, {
+            jobId: next.job_id,
+            deadlineMs: Math.min(jobTimeoutMs, workerMaxTimeoutMs),
+            thread: next.otter_thread_url,
+            onThread: url => jobs.linkThread(next.job_id, url),
+            onProgress: phase => jobs.reportProgress(next.job_id, phase),
+            onSubmitted: queryUuid => jobs.markSubmitted(next.job_id, queryUuid),
+          });
+          if (!result.url) throw failure('otter_thread_url');
+        } catch (error) {
+          const detail = error instanceof GatewayError ? error : failure('otter_answer');
+          jobs.fail(next, { code: detail.code, message: detail.message });
+          return;
+        }
+        if (result.queryUuid) jobs.markSubmitted(next.job_id, result.queryUuid);
+        jobs.complete(next, { answer: result.content, otter_thread_url: result.url });
+      })().catch(reportStoreError).finally(() => {
+        dispatchTasks.delete(task);
+        pump();
+      });
+      dispatchTasks.add(task);
+    }
   }
 
   function send(socket, payload) {
@@ -168,48 +173,60 @@ export function createGateway({
     if (signal.aborted) throw failure('client_cancelled');
     if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
     if (prompt !== undefined && !workerSupportsWork) throw failure('browser_upgrade_required');
-    if (job) {
-      const busyFor = Math.max(0, Math.round((Date.now() - job.startedMs) / 1000));
+    if (activeRuns.size >= workerMaxConcurrency) {
+      const oldest = activeRuns.values().next().value;
+      const busyFor = oldest ? Math.max(0, Math.round((Date.now() - oldest.startedMs) / 1000)) : 0;
       const queued = jobs && !storeFailed ? jobs.queuedCount() : 0;
       const [, baseMessage] = errors.browser_busy;
       throw new GatewayError(409, 'browser_busy',
-        `${baseMessage} (active_job_id=${job.jobId ?? job.id}, phase=${job.phase ?? 'starting'}, busy_for=${busyFor}s, queued_jobs=${queued})`);
+        `${baseMessage} (active_job_id=${oldest?.jobId ?? oldest?.id ?? 'unknown'}, active_jobs=${activeRuns.size}/${workerMaxConcurrency}, phase=${oldest?.phase ?? 'starting'}, busy_for=${busyFor}s, queued_jobs=${queued})`);
     }
 
     return new Promise((resolve, reject) => {
       const id = randomUUID();
       const owner = worker;
+      let settled = false;
+      let entry;
       const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        if (job?.ackTimer) clearTimeout(job.ackTimer);
+        if (entry?.ackTimer) clearTimeout(entry.ackTimer);
         signal.removeEventListener('abort', abort);
-        job = null;
+        activeRuns.delete(id);
         if (error) reject(error);
         else resolve(result);
         queueMicrotask(pump);
       };
-      const cancel = code => {
+      const cancel = (code, { recycleSocket = false } = {}) => {
         send(owner, { type: 'cancel', id });
-        owner.close(1012);
         finish(failure(code));
+        if (recycleSocket) owner.close(1012);
       };
-      const abort = () => cancel('client_cancelled');
-      const timer = setTimeout(() => cancel('otter_timeout'), deadlineMs);
+      const abort = () => cancel('client_cancelled', { recycleSocket: !workerSupportsConcurrentReads && activeRuns.size <= 1 });
+      const timer = setTimeout(
+        () => cancel('otter_timeout', { recycleSocket: !workerSupportsConcurrentReads && activeRuns.size <= 1 }),
+        deadlineMs,
+      );
+      const effectiveAckMs = Math.min(deadlineMs, ackTimeoutMs);
       const ackTimer = prompt !== undefined && workerSupportsProgress && ackTimeoutMs > 0
-        ? setTimeout(() => cancel('browser_disconnected'), Math.min(deadlineMs, ackTimeoutMs))
+        ? setTimeout(() => {
+            const workerSilent = Date.now() - lastWorkerActivityMs >= effectiveAckMs;
+            cancel('browser_disconnected', { recycleSocket: workerSilent || activeRuns.size <= 1 });
+          }, effectiveAckMs)
         : null;
       function linkThread(url) {
-        if (job.thread) return true;
+        if (entry.thread) return true;
         try { onThread?.(url); } catch {
           reportStoreError();
           cancel('job_store_unavailable');
           return false;
         }
-        job.thread = url;
+        entry.thread = url;
         return true;
       }
       function reportProgress(phase) {
-        if (job) job.phase = phase;
+        if (entry) entry.phase = phase;
         try { onProgress?.(phase); } catch {
           reportStoreError();
           cancel('job_store_unavailable');
@@ -221,7 +238,11 @@ export function createGateway({
           cancel('job_store_unavailable');
         }
       }
-      job = { id, jobId, owner, finish, thread, startedMs: Date.now(), phase: 'starting', ackTimer, linkThread, reportProgress, markSubmitted };
+      entry = {
+        id, jobId, owner, finish, thread, startedMs: Date.now(), phase: 'starting', ackTimer,
+        linkThread, reportProgress, markSubmitted,
+      };
+      activeRuns.set(id, entry);
       signal.addEventListener('abort', abort, { once: true });
       send(owner, {
         ...(prompt === undefined
@@ -287,9 +308,12 @@ export function createGateway({
         workerSupportsProgress = false;
         workerSupportsWork = false;
         workerSupportsConcurrentReads = false;
+        workerMaxConcurrency = 1;
         workerMaxTimeoutMs = LEGACY_JOB_TIMEOUT_MS;
       }
-      if (job?.owner === socket) job.finish(failure('browser_disconnected'));
+      for (const activeJob of [...activeRuns.values()]) {
+        if (activeJob.owner === socket) activeJob.finish(failure('browser_disconnected'));
+      }
       for (const read of [...pendingReads.values()]) {
         if (read.owner === socket) read.finish(failure('browser_disconnected'));
       }
@@ -310,10 +334,14 @@ export function createGateway({
         }
         clearTimeout(authenticateBy);
         worker = socket;
+        lastWorkerActivityMs = Date.now();
         workerSupportsThreads = msg.supports_threads === true;
         workerSupportsProgress = msg.supports_progress === true;
         workerSupportsWork = msg.supports_work === true;
         workerSupportsConcurrentReads = msg.supports_concurrent_reads === true;
+        workerMaxConcurrency = Number.isInteger(msg.max_concurrency) && msg.max_concurrency >= 1
+          ? Math.min(msg.max_concurrency, MAX_CONCURRENT_JOBS)
+          : 1;
         workerMaxTimeoutMs = Number.isInteger(msg.max_timeout_ms) && msg.max_timeout_ms >= LEGACY_JOB_TIMEOUT_MS
           ? Math.min(msg.max_timeout_ms, JOB_TIMEOUT_MS)
           : (workerSupportsProgress ? 600_000 : LEGACY_JOB_TIMEOUT_MS);
@@ -321,34 +349,36 @@ export function createGateway({
         pump();
         return;
       }
+      lastWorkerActivityMs = Date.now();
+      const activeJob = typeof msg?.id === 'string' ? activeRuns.get(msg.id) : null;
       if (msg?.type === 'ping') {
         send(socket, { type: 'pong' });
-      } else if (job?.owner === socket && msg?.id === job.id) {
-        if (job.ackTimer) {
-          clearTimeout(job.ackTimer);
-          job.ackTimer = null;
+      } else if (activeJob && activeJob.owner === socket) {
+        if (activeJob.ackTimer) {
+          clearTimeout(activeJob.ackTimer);
+          activeJob.ackTimer = null;
         }
         if (msg.type === 'progress') {
           const phase = jobPhaseSchema.safeParse(msg.phase);
-          if (phase.success) job.reportProgress(phase.data);
+          if (phase.success) activeJob.reportProgress(phase.data);
         }
         if (msg.type === 'submitted') {
           const queryUuid = validUuid(msg.query_message_uuid) ? msg.query_message_uuid.toLowerCase() : undefined;
-          job.markSubmitted(queryUuid);
+          activeJob.markSubmitted(queryUuid);
         }
-        if (msg.type === 'thread' && !job.thread) {
+        if (msg.type === 'thread' && !activeJob.thread) {
           const url = threadUrl(msg.thread_url);
-          if (url) job.linkThread(url);
+          if (url) activeJob.linkThread(url);
         }
-        if (msg.type === 'error') job.finish(failure(msg.code));
+        if (msg.type === 'error') activeJob.finish(failure(msg.code));
         if (msg.type === 'result') {
           const content = typeof msg.text === 'string' ? msg.text.trim() : '';
           const url = threadUrl(msg.thread_url);
           const queryUuid = validUuid(msg.query_message_uuid) ? msg.query_message_uuid.toLowerCase() : undefined;
           const matchedTurn = msg.matched_turn === true;
-          if (!content || content.length > MAX_ANSWER) job.finish(failure('otter_answer'));
-          else if (job.thread && job.thread !== url) job.finish(failure('otter_thread_url'));
-          else if (!url || job.linkThread(url)) job.finish(null, { id: job.id, content, url, queryUuid, matchedTurn });
+          if (!content || content.length > MAX_ANSWER) activeJob.finish(failure('otter_answer'));
+          else if (activeJob.thread && activeJob.thread !== url) activeJob.finish(failure('otter_thread_url'));
+          else if (!url || activeJob.linkThread(url)) activeJob.finish(null, { id: activeJob.id, content, url, queryUuid, matchedTurn });
         }
       } else {
         const pendingRead = typeof msg?.id === 'string' ? pendingReads.get(msg.id) : null;
@@ -382,10 +412,18 @@ export function createGateway({
         throw new GatewayError(401, 'unauthorized', 'A valid local API key is required.');
       }
       if (req.method === 'GET' && req.url === '/health') {
+        const connected = worker?.readyState === WebSocket.OPEN;
         return json(res, 200, {
-          status: 'ok', version: VERSION, browser_connected: worker?.readyState === WebSocket.OPEN,
-          browser_work_ready: worker?.readyState === WebSocket.OPEN && workerSupportsWork,
-          busy: Boolean(job), queued_jobs: jobs && !storeFailed ? jobs.queuedCount() : null,
+          status: 'ok',
+          version: VERSION,
+          browser_connected: connected,
+          browser_work_ready: connected && workerSupportsWork,
+          busy: activeRuns.size > 0,
+          saturated: connected ? activeRuns.size >= workerMaxConcurrency : false,
+          active_jobs: activeRuns.size,
+          max_concurrency: connected ? workerMaxConcurrency : 0,
+          queued_jobs: jobs && !storeFailed ? jobs.queuedCount() : null,
+          ...(jobs && !storeFailed ? { stored_jobs: jobs.storedCount() } : {}),
         });
       }
       if (req.method === 'GET' && req.url === '/v1/models') {
@@ -496,7 +534,7 @@ export function createGateway({
       if (!closePromise) {
         closing = true;
         clearInterval(maintenance);
-        if (job) job.finish(failure('browser_disconnected'));
+        for (const activeJob of [...activeRuns.values()]) activeJob.finish(failure('browser_disconnected'));
         for (const read of [...pendingReads.values()]) read.finish(failure('browser_disconnected'));
         const socketsClosed = new Promise(resolve => {
           for (const socket of wsServer.clients) socket.terminate();
@@ -504,7 +542,7 @@ export function createGateway({
           server.close(resolve);
           server.closeAllConnections();
         });
-        closePromise = Promise.all([socketsClosed, dispatching]);
+        closePromise = Promise.all([socketsClosed, ...dispatchTasks]);
       }
       return closePromise;
     },

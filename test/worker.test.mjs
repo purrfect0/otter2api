@@ -73,6 +73,7 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
   assert.equal(outbound[0].supports_progress, true);
   assert.equal(outbound[0].supports_work, true);
   assert.equal(outbound[0].supports_concurrent_reads, true);
+  assert.equal(outbound[0].max_concurrency, 4);
   socket.receive({ type: 'ready' });
   socket.receive({ type: 'run', id: 'legacy', prompt: 'Old gateway.', timeout_ms: 285_000 });
   assert.deepEqual(outbound.pop(), { type: 'error', id: 'legacy', code: 'browser_upgrade_required' });
@@ -193,4 +194,94 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
   assert.equal(injections, 5, 'do not inject the prompt into an empty redirect destination');
   assert.deepEqual(removed, active ? [1, 2, 3, 4, 5] : [2, 4, 5]);
   assert.deepEqual(opened.map(tab => tab.active), Array(5).fill(active));
+});
+
+test('worker executes up to 4 parallel jobs across separate tabs and rejects a 5th with browser_busy', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'otter2api-worker-parallel-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await cp(new URL('../extension/', import.meta.url), directory, { recursive: true });
+  await writeFile(join(directory, 'package.json'), '{"type":"module"}');
+  await writeFile(join(directory, 'pairing.js'), 'export const endpoint = "ws://local/worker", token = "test", activateTabs = true;');
+
+  const outbound = [];
+  const removed = [];
+  const activated = [];
+  const pollResolvers = new Map();
+  let socket;
+  let nextTab = 0;
+  let updated;
+  const ignored = { addListener() {} };
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    send(data) { outbound.push(JSON.parse(data)); }
+    receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
+  };
+  globalThis.chrome = {
+    action: { setBadgeText: async () => {}, setTitle: async () => {}, onClicked: ignored },
+    alarms: { create: async () => {}, onAlarm: ignored },
+    runtime: { onStartup: ignored, onInstalled: ignored },
+    tabs: {
+      onUpdated: { addListener(fn) { updated = fn; } },
+      create: async () => ({ id: ++nextTab }),
+      get: async id => ({ id, status: 'complete', url: 'https://otter.ai/otter-chat' }),
+      update: async (id, opts) => { if (opts?.active) activated.push(id); return { id }; },
+      remove: async id => { removed.push(id); },
+    },
+    scripting: {
+      executeScript: ({ target, args }) => {
+        if (typeof args[0] === 'string' && args[0].startsWith('Prompt ')) {
+          const jobId = args[3];
+          return Promise.resolve([{ result: { submitted: true, query_message_uuid: `00000000-0000-4000-8000-00000000000${jobId.slice(-1)}` } }]);
+        }
+        const jobId = args[0];
+        return new Promise(resolve => { pollResolvers.set(jobId, { tabId: target.tabId, resolve }); });
+      },
+    },
+  };
+  t.after(() => {
+    globalThis.WebSocket = originalSocket;
+    delete globalThis.chrome;
+  });
+
+  await import(pathToFileURL(join(directory, 'worker.js')).href);
+  socket.onopen();
+  socket.receive({ type: 'ready' });
+
+  for (let i = 1; i <= 4; i++) {
+    socket.receive({ type: 'run', mode: 'work', id: `job-${i}`, prompt: `Prompt ${i}`, timeout_ms: 285_000 });
+  }
+  for (let tick = 0; tick < 30 && pollResolvers.size < 4; tick++) await setImmediate();
+  assert.equal(pollResolvers.size, 4, 'all 4 jobs submitted sequentially and entered parallel monitoring');
+  assert.deepEqual(activated, [1, 2, 3, 4]);
+
+  socket.receive({ type: 'run', mode: 'work', id: 'job-5', prompt: 'Prompt 5', timeout_ms: 285_000 });
+  await setImmediate();
+  assert.deepEqual(outbound.find(m => m.id === 'job-5'), { type: 'error', id: 'job-5', code: 'browser_busy' });
+
+  const thread2 = 'https://otter.ai/otter-chat?threadUUID=22222222-2222-4222-8222-222222222222';
+  updated(2, { url: thread2 });
+  assert.ok(outbound.some(m => m.type === 'thread' && m.id === 'job-2' && m.thread_url === thread2));
+  assert.ok(!outbound.some(m => m.type === 'thread' && m.id === 'job-1'));
+
+  socket.receive({ type: 'cancel', id: 'job-3' });
+  socket.receive({ type: 'run', mode: 'work', id: 'job-6', prompt: 'Prompt 6', timeout_ms: 285_000 });
+  for (let tick = 0; tick < 20 && !pollResolvers.has('job-6'); tick++) await setImmediate();
+  assert.ok(pollResolvers.has('job-6'), 'cancel frees the worker slot synchronously before removeTab settles');
+  assert.deepEqual(removed, [3], 'cancelling job-3 closes only tab 3');
+
+  const thread1 = 'https://otter.ai/otter-chat?threadUUID=11111111-1111-4111-8111-111111111111';
+  pollResolvers.get('job-1').resolve([{ result: { text: 'Answer 1', thread_url: thread1 } }]);
+  for (let tick = 0; tick < 10; tick++) await setImmediate();
+  assert.ok(outbound.some(m => m.type === 'result' && m.id === 'job-1' && m.text === 'Answer 1'));
+  assert.deepEqual(removed, [3, 1]);
+
+  socket.receive({ type: 'cancel', id: 'job-2' });
+  socket.receive({ type: 'cancel', id: 'job-4' });
+  socket.receive({ type: 'cancel', id: 'job-6' });
+  for (let tick = 0; tick < 10; tick++) await setImmediate();
+  assert.deepEqual(removed.sort((a, b) => a - b), [1, 2, 3, 4, 5]);
 });

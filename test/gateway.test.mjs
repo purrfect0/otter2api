@@ -526,3 +526,89 @@ test('concurrent fetch_thread runs alongside active jobs, browser_busy includes 
   assert.equal(failedZombie.error.code, 'browser_disconnected');
   assert.equal(failedZombie.submitted, false);
 });
+
+test('parallel worker runs up to max_concurrency jobs across agents, serializes shared conversations, and isolates slot timeouts', async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-parallel-slots-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const gateway = await start(t, { jobsDir, timeoutMs: 140, jobTimeoutMs: 5_000, ackTimeoutMs: 5_000 });
+  const worker = gateway.connect();
+  await once(worker, 'open');
+  const ready = once(worker, 'message');
+  const inbound = [];
+  worker.on('message', payload => inbound.push(JSON.parse(payload)));
+  worker.send(JSON.stringify({
+    type: 'hello',
+    token: workerToken,
+    max_concurrency: 3,
+    supports_threads: true,
+    supports_progress: true,
+    supports_work: true,
+    supports_concurrent_reads: true,
+    max_timeout_ms: 900_000,
+  }));
+  assert.equal(JSON.parse((await ready)[0]).type, 'ready');
+
+  const waitForRuns = async count => {
+    const deadline = Date.now() + 2_000;
+    while (inbound.filter(m => m.type === 'run').length < count) {
+      assert.ok(Date.now() < deadline, `Expected ${count} run commands`);
+      await new Promise(r => setTimeout(r, 15));
+    }
+    return inbound.filter(m => m.type === 'run');
+  };
+
+  const a1 = await (await gateway.submit({ prompt: 'Alpha turn 1', conversation_key: 'antigravity:alpha' })).json();
+  const a2 = await (await gateway.submit({ prompt: 'Alpha turn 2', conversation_key: 'antigravity:alpha' })).json();
+  const b1 = await (await gateway.submit({ prompt: 'Beta turn 1', conversation_key: 'antigravity:beta' })).json();
+  const syncThirdSlot = gateway.complete();
+
+  const runs = await waitForRuns(3);
+  assert.equal(runs.length, 3);
+  const runByPrompt = text => runs.find(r => r.prompt.includes(text));
+  const runA1 = runByPrompt('Alpha turn 1');
+  const runB1 = runByPrompt('Beta turn 1');
+  const runSync = runByPrompt('Quote the first line.');
+  assert.ok(runA1 && runB1 && runSync);
+
+  worker.send(JSON.stringify({ type: 'progress', id: runA1.id, phase: 'generating' }));
+  worker.send(JSON.stringify({ type: 'progress', id: runB1.id, phase: 'generating' }));
+
+  const a2State = await gateway.status(a2.job_id);
+  assert.equal(a2State.status, 'queued');
+  assert.equal(a2State.blocked_by_conversation, true);
+
+  const healthBusy = await (await fetch(`${gateway.base}/health`, { headers: gateway.headers })).json();
+  assert.equal(healthBusy.busy, true);
+  assert.equal(healthBusy.saturated, true);
+  assert.equal(healthBusy.active_jobs, 3);
+  assert.equal(healthBusy.max_concurrency, 3);
+  assert.equal(healthBusy.queued_jobs, 1);
+
+  const syncOverflow = await gateway.complete();
+  assert.equal(syncOverflow.status, 409);
+  assert.match((await syncOverflow.json()).error.message, /active_jobs=3\/3/);
+
+  // Let the 3rd slot (syncThirdSlot) time out at 140ms; worker socket stays open and Alpha + Beta remain running
+  const syncExpired = await syncThirdSlot;
+  assert.equal(syncExpired.status, 504);
+  assert.equal((await syncExpired.json()).error.code, 'otter_timeout');
+  assert.ok(inbound.some(m => m.type === 'cancel' && m.id === runSync.id));
+  assert.equal(worker.readyState, WebSocket.OPEN);
+  assert.equal((await gateway.status(a1.job_id)).status, 'running');
+  assert.equal((await gateway.status(b1.job_id)).status, 'running');
+
+  const urlAlpha = 'https://otter.ai/otter-chat?threadUUID=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const urlBeta = 'https://otter.ai/otter-chat?threadUUID=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  worker.send(JSON.stringify({ type: 'result', id: runA1.id, text: 'Alpha 1 answer', thread_url: urlAlpha }));
+  assert.equal((await gateway.status(a1.job_id, 1_000)).status, 'ready_for_review');
+
+  const runsAfterAlpha = await waitForRuns(4);
+  const runA2 = runsAfterAlpha[3];
+  assert.ok(runA2.prompt.includes('Alpha turn 2'));
+  assert.equal(runA2.thread_url, urlAlpha);
+
+  worker.send(JSON.stringify({ type: 'result', id: runB1.id, text: 'Beta 1 answer', thread_url: urlBeta }));
+  worker.send(JSON.stringify({ type: 'result', id: runA2.id, text: 'Alpha 2 answer', thread_url: urlAlpha }));
+  assert.equal((await gateway.status(b1.job_id, 1_000)).status, 'ready_for_review');
+  assert.equal((await gateway.status(a2.job_id, 1_000)).status, 'ready_for_review');
+});

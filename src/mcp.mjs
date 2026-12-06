@@ -38,7 +38,7 @@ serveStdio(() => {
 
   server.registerTool('otter_submit', {
     title: 'Submit an Otter task',
-    description: 'Queue a task in Otter2API and return its job ID. Use a stable conversation_key in agent:project format for all turns in a shared project chat. Omit that key for an isolated chat. Supply accessible source links. Use a different request_id for each logical task and reuse it only to retry that exact submission. Follow that job with otter_status. A background job can run for up to 15 minutes (up to 7 minutes without visible DOM changes while actively streaming, otherwise 3 minutes) plus a final check.',
+    description: 'Queue a task in Otter2API and return its job ID. Up to 4 independent conversations run in parallel; turns sharing a conversation_key serialize automatically without blocking other agents. Use a stable conversation_key in agent:project format for all turns in a shared project chat, or omit it for an isolated chat. Supply accessible source links. Use a different request_id for each logical task and reuse it only to retry that exact submission. Follow that job with otter_status. A background job can run for up to 15 minutes (up to 7 minutes without visible DOM changes while actively streaming, otherwise 3 minutes) plus a final check.',
     inputSchema: submitSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async (submission, ctx) => {
@@ -51,7 +51,7 @@ serveStdio(() => {
 
   server.registerTool('otter_status', {
     title: 'Check an Otter task',
-    description: 'Return job state, observed phase, last_progress_at, and result when available. While queued or running, keep checking the same job_id. Use wait_ms up to 25000 per call. After timeout, call otter_fetch_thread to inspect the latest answer in the associated chat before submitting again.',
+    description: 'Return job state, queue_position/blocked_by_conversation while queued, observed phase, last_progress_at, and result when available. While queued or running, keep checking the same job_id. Use wait_ms up to 25000 per call. After timeout, call otter_fetch_thread to inspect the latest answer in the associated chat before submitting again.',
     inputSchema: statusInputSchema,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ job_id, wait_ms }, ctx) => {
