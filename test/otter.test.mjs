@@ -3,7 +3,7 @@ import { createHash, webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
-import { cancelOtterRun, clearStagedFiles, readOtterRun, runInOtter, stageFileChunk, triggerSidebarAiChat } from '../extension/otter.js';
+import { cancelOtterRun, clearStagedFiles, readOtterRun, runInOtter, stageFileChunk, triggerNewChatButton, triggerSidebarAiChat } from '../extension/otter.js';
 
 test('new submissions switch to Work or stop before sending', async () => {
   for (const workAvailable of [true, false]) {
@@ -816,4 +816,61 @@ test('main-effort.js intercepts URL fetch inputs, maps unknown statuses, and can
   const canceled = await runInContext(`(${runInOtter.toString()})('Cancel test', 60000, null, 'cancel-upload', { expectFiles: 1 })`, ctxCancel);
   assert.equal(canceled.code, 'client_cancelled');
   assert.equal(submitted, 0);
+});
+
+test('triggerNewChatButton skips session-history dropdown ("New chat") and clicks real New chat button', async () => {
+  let historyClicked = false;
+  let popupClicked = false;
+  let disabledClicked = false;
+  let newChatClicked = false;
+  let clock = 0;
+  const visible = { getClientRects: () => [1] };
+  const sessionHistoryBtn = {
+    ...visible,
+    disabled: false,
+    textContent: 'New chat',
+    getAttribute: n => (n === 'data-testid' ? 'session-history' : null),
+    click: () => { historyClicked = true; },
+  };
+  const popupMenuBtn = {
+    ...visible,
+    disabled: false,
+    textContent: 'New chat',
+    getAttribute: n => (n === 'aria-haspopup' ? 'menu' : null),
+    click: () => { popupClicked = true; },
+  };
+  const disabledNewBtn = {
+    ...visible,
+    disabled: true,
+    textContent: 'New',
+    getAttribute: n => (n === 'aria-label' ? 'New chat' : null),
+    click: () => { disabledClicked = true; },
+  };
+  const realNewChatBtn = {
+    ...visible,
+    disabled: false,
+    textContent: 'New',
+    getAttribute: n => (n === 'data-testid' ? 'button-ghost' : n === 'aria-label' ? 'New chat' : n === 'aria-haspopup' ? 'false' : null),
+    click: () => { newChatClicked = true; },
+  };
+  const ctx = createContext({
+    location: new URL('https://otter.ai/otter-chat?threadUUID=11111111-1111-4111-8111-111111111111'),
+    URL,
+    document: {
+      querySelector: () => null,
+      querySelectorAll: () => [sessionHistoryBtn, popupMenuBtn, disabledNewBtn, realNewChatBtn],
+    },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => clock },
+    setTimeout: cb => {
+      clock += 500;
+      cb();
+    },
+  });
+  const res = await runInContext(`(${triggerNewChatButton.toString()})(30000)`, ctx);
+  assert.equal(historyClicked, false, 'must not click session-history dropdown');
+  assert.equal(popupClicked, false, 'must not click aria-haspopup=menu button');
+  assert.equal(disabledClicked, false, 'must skip disabled matching buttons');
+  assert.equal(newChatClicked, true, 'must click enabled real New chat button even with aria-haspopup=false');
+  assert.equal(res?.clicked, true);
 });

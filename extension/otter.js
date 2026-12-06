@@ -601,9 +601,9 @@ export function clearOtterRunCancel(runId) {
 
 export async function triggerSidebarAiChat(deadline, options = null) {
   const now = Date.now();
-  const end = Math.min(deadline ?? now + 10_000, now + 10_000);
+  const end = Math.min(deadline ?? now + 15_000, now + 15_000);
   const cleanWaitUntil = options?.waitCleanShell
-    ? (end - now > 1_000 ? Math.min(end - 500, now + 7_000) : end)
+    ? (end - now > 1_000 ? Math.min(end - 500, now + 12_000) : end)
     : 0;
   const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
   const clickable = 'a,button,[role="button"],[role="link"]';
@@ -647,11 +647,28 @@ export async function triggerSidebarAiChat(deadline, options = null) {
 export async function triggerNewChatButton(deadline) {
   const end = Math.min(deadline ?? Date.now() + 5_000, Date.now() + 5_000);
   const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const hasBlockingPopup = el => {
+    const value = el.getAttribute?.('aria-haspopup');
+    return value !== null && value !== undefined && value !== 'false';
+  };
+  const isEnabled = el => !el.disabled && el.getAttribute?.('aria-disabled') !== 'true';
+  const labelMatches = el => {
+    const ariaOrTitle = (el.getAttribute?.('aria-label') || el.getAttribute?.('title') || '').trim();
+    if (ariaOrTitle) return /^new(?:\s+chat)?$/i.test(ariaOrTitle);
+    return /^new(?:\s+chat)?$/i.test((el.textContent || '').trim());
+  };
+  const isNewButton = el => visible(el) &&
+    isEnabled(el) &&
+    el.getAttribute?.('data-testid') !== 'session-history' &&
+    !hasBlockingPopup(el) &&
+    labelMatches(el);
   while (Date.now() < end) {
     if (location.pathname === '/otter-chat' && !new URL(location.href).searchParams.has('threadUUID')) return { alreadyNew: true };
-    const candidates = [...document.querySelectorAll('button,a,[role="button"]')];
-    const btn = candidates.find(el => visible(el) && /^new(?:\s+chat)?$/i.test((el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '').trim()));
-    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+    const scope = document.querySelector?.('#main-content, main, [role="main"]') ?? document;
+    const candidates = [...(scope.querySelectorAll?.('button,a,[role="button"]') ?? [])];
+    const btn = candidates.find(el => isNewButton(el) && (el.getAttribute?.('aria-label') || el.getAttribute?.('title')))
+      ?? candidates.find(isNewButton);
+    if (btn) {
       btn.click();
       return { clicked: true };
     }

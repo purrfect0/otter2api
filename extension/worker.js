@@ -11,9 +11,35 @@ const activeReads = new Map();
 const activeJobs = new Map();
 const pendingChunks = new Map();
 let submitChain = Promise.resolve();
+const BAD_SEED_TTL_MS = 30 * 60_000;
+const RECOVERY_BUDGET_MS = 90_000;
+const badSeeds = new Map();
 let connection;
 let retry;
 let lastWorkThread = null;
+let directChatClassic = false;
+
+function isBadSeed(seed) {
+  if (!seed) return false;
+  const expires = badSeeds.get(seed);
+  if (!expires) return false;
+  if (expires <= Date.now()) {
+    badSeeds.delete(seed);
+    return false;
+  }
+  return true;
+}
+
+function markBadSeed(seed) {
+  if (!seed) return;
+  badSeeds.set(seed, Date.now() + BAD_SEED_TTL_MS);
+  if (lastWorkThread === seed) lastWorkThread = null;
+}
+
+function isPreSubmitFailure(res) {
+  return !res || (!res.submitted && !res.ready &&
+    ['otter_classic_shell', 'otter_interface', 'otter_work_unavailable'].includes(res.code));
+}
 
 function withSubmitGate(job, fn) {
   const previous = submitChain;
@@ -195,7 +221,9 @@ async function waitTabPath(job, predicate, timeoutMs = 15_000) {
 }
 
 async function discoverWorkThread(preferredSeed) {
-  const seed = lastWorkThread ?? threadUrl(preferredSeed);
+  const cleanLast = lastWorkThread && !isBadSeed(lastWorkThread) ? lastWorkThread : null;
+  const cleanPreferred = threadUrl(preferredSeed);
+  const seed = cleanLast ?? (cleanPreferred && !isBadSeed(cleanPreferred) ? cleanPreferred : null);
   if (seed) return seed;
   if (typeof fetch !== 'function') return null;
   try {
@@ -207,49 +235,78 @@ async function discoverWorkThread(preferredSeed) {
     if (!res.ok) return null;
     const data = await res.json().catch(() => null);
     const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-    const match = sessions.find(s => s?.scope === 'work_session' && validUuid(s?.thread_uuid));
-    if (!match) return null;
-    const found = `https://otter.ai/otter-chat?threadUUID=${match.thread_uuid.toLowerCase()}`;
-    lastWorkThread = found;
-    return found;
+    const toThread = s => (validUuid(s?.thread_uuid) ? `https://otter.ai/otter-chat?threadUUID=${s.thread_uuid.toLowerCase()}` : null);
+    const candidates = [
+      ...sessions.filter(s => s?.scope === 'work_session'),
+      ...sessions.filter(s => s?.scope !== 'work_session'),
+    ];
+    for (const s of candidates) {
+      const found = toThread(s);
+      if (found && !isBadSeed(found)) return found;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-async function recoverClassicShell(job, inject, seedUrl = HOME) {
-  await chrome.tabs.update(job.tabId, { url: seedUrl, ...(pairing.activateTabs === true ? { active: true } : {}) });
+async function replaceJobTab(job, url) {
+  const prevTabId = job.tabId;
+  const tab = await chrome.tabs.create({ url, active: pairing.activateTabs === true });
+  if (job.cancelled) {
+    await removeTab(tab?.id);
+    return false;
+  }
+  job.tabId = tab.id;
+  if (prevTabId !== undefined && prevTabId !== tab.id) {
+    await removeTab(prevTabId);
+  }
+  return true;
+}
+
+async function recoverClassicShell(job, inject, seedUrl = HOME, recoveryDeadline = job.deadline) {
+  const boundedDeadline = Math.min(job.deadline, recoveryDeadline);
+  if (boundedDeadline <= Date.now()) return false;
+  if (!(await replaceJobTab(job, seedUrl))) return false;
+  const boundedJob = boundedDeadline < job.deadline
+    ? {
+        get cancelled() { return job.cancelled; },
+        get tabId() { return job.tabId; },
+        get requestedThread() { return job.requestedThread; },
+        deadline: boundedDeadline,
+      }
+    : job;
   const isHome = seedUrl === HOME;
   const ready = await waitTabPath(
-    job,
+    boundedJob,
     (tab, url) => (isHome ? url.pathname === '/home' : threadUrl(tab.url) === seedUrl),
     15_000,
   );
   if (job.cancelled || !ready) return false;
-  const clickRes = await inject(triggerSidebarAiChat, [job.deadline, isHome ? null : { waitCleanShell: true }]);
+  const clickRes = await inject(triggerSidebarAiChat, [boundedDeadline, isHome ? null : { waitCleanShell: true }]);
   if (job.cancelled || !clickRes?.clicked) return false;
   let chatTab = await waitTabPath(
-    job,
+    boundedJob,
     (_, url) => url.pathname === '/otter-chat' && (isHome || !url.searchParams.has('threadUUID')),
-    isHome ? 15_000 : 8_000,
+    isHome ? 15_000 : 10_000,
   );
   if (!isHome && !chatTab && !job.cancelled) {
-    const onChat = await waitTabPath(job, (_, url) => url.pathname === '/otter-chat', 1_000);
+    const onChat = await waitTabPath(boundedJob, (_, url) => url.pathname === '/otter-chat', 1_000);
     if (onChat) {
-      await inject(triggerNewChatButton, [job.deadline]);
+      await inject(triggerNewChatButton, [boundedDeadline]);
       if (job.cancelled) return false;
-      chatTab = await waitTabPath(job, (_, url) => url.pathname === '/otter-chat' && !url.searchParams.has('threadUUID'), 6_000);
+      chatTab = await waitTabPath(boundedJob, (_, url) => url.pathname === '/otter-chat' && !url.searchParams.has('threadUUID'), 6_000);
     }
     if (!chatTab) return false;
   }
   if (job.cancelled || !chatTab) return false;
   if (isHome && new URL(chatTab.url).searchParams.has('threadUUID')) {
-    await inject(triggerNewChatButton, [job.deadline]);
+    await inject(triggerNewChatButton, [boundedDeadline]);
     if (job.cancelled) return false;
-    chatTab = await waitTabPath(job, (_, url) => url.pathname === '/otter-chat' && !url.searchParams.has('threadUUID'), 6_000);
+    chatTab = await waitTabPath(boundedJob, (_, url) => url.pathname === '/otter-chat' && !url.searchParams.has('threadUUID'), 6_000);
     if (!chatTab) return false;
   }
-  const err = await otterLoaded(job);
+  const err = await otterLoaded(boundedJob);
   return !err;
 }
 
@@ -281,7 +338,7 @@ async function execute(socket, message) {
     return;
   }
   const validSeed = threadUrl(seedThreadUrl);
-  if (!readOnly && validSeed && !lastWorkThread) lastWorkThread = validSeed;
+  if (!readOnly && validSeed && !lastWorkThread && !isBadSeed(validSeed)) lastWorkThread = validSeed;
   const job = { id, socket, requestedThread, readOnly, deadline: Date.now() + timeout_ms, cancelled: false };
   activeJobs.set(id, job);
   let reply;
@@ -326,32 +383,64 @@ async function execute(socket, message) {
       let recoveredClassic = false;
       const runOptions = attachedFiles.length > 0 ? { prepareOnly: true } : null;
       const prepStage = await Promise.race([withSubmitGate(job, async () => {
-        const tab = await chrome.tabs.create({ url: requestedThread ?? CHAT, active: pairing.activateTabs === true });
-        job.tabId = tab.id;
-        if (job.cancelled) return { cancelled: true };
-        const error = await Promise.race([otterLoaded(job), stopped.then(() => 'cancelled')]);
-        if (job.cancelled || error === 'cancelled') return { cancelled: true };
-        if (error) return { error };
-        job.thread = requestedThread ?? undefined;
-        if (pairing.activateTabs === true) {
-          await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
+        const recoveryDeadline = Math.min(job.deadline, Date.now() + RECOVERY_BUDGET_MS);
+        let fastTried = false;
+        if (!requestedThread && directChatClassic) {
+          const fastSeed = await discoverWorkThread(seedThreadUrl);
+          if (job.cancelled) return { cancelled: true };
+          if (fastSeed) {
+            fastTried = true;
+            report('preparing_message');
+            if (await recoverClassicShell(job, inject, fastSeed, recoveryDeadline)) {
+              if (job.cancelled) return { cancelled: true };
+              job.thread = undefined;
+              if (pairing.activateTabs === true) {
+                await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
+              }
+              const fastRes = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+              if (job.cancelled) return { cancelled: true };
+              if (!isPreSubmitFailure(fastRes)) {
+                return { result: fastRes };
+              }
+            }
+            if (job.cancelled) return { cancelled: true };
+            markBadSeed(fastSeed);
+            directChatClassic = false;
+          }
         }
-        report('preparing_message');
-        let res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+
+        let res;
+        if (!fastTried) {
+          if (!(await replaceJobTab(job, requestedThread ?? CHAT))) return { cancelled: true };
+          const error = await Promise.race([otterLoaded(job), stopped.then(() => 'cancelled')]);
+          if (job.cancelled || error === 'cancelled') return { cancelled: true };
+          if (error) return { error };
+          job.thread = requestedThread ?? undefined;
+          if (pairing.activateTabs === true) {
+            await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
+          }
+          report('preparing_message');
+          res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+        } else {
+          res = { code: 'otter_classic_shell' };
+        }
+
         if (res?.code === 'otter_classic_shell' && !requestedThread && !recoveredClassic && !job.cancelled) {
+          directChatClassic = true;
           recoveredClassic = true;
           const workSeed = await discoverWorkThread(seedThreadUrl);
           if (job.cancelled) return { cancelled: true };
           if (workSeed) {
-            if (await recoverClassicShell(job, inject, workSeed)) {
+            if (await recoverClassicShell(job, inject, workSeed, recoveryDeadline)) {
               if (job.cancelled) return { cancelled: true };
               res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
-            } else if (workSeed === lastWorkThread) {
-              lastWorkThread = null;
+              if (isPreSubmitFailure(res)) markBadSeed(workSeed);
+            } else {
+              markBadSeed(workSeed);
             }
           }
-          if (res?.code === 'otter_classic_shell' && !job.cancelled) {
-            if (await recoverClassicShell(job, inject, HOME)) {
+          if (isPreSubmitFailure(res) && !job.cancelled) {
+            if (await recoverClassicShell(job, inject, HOME, recoveryDeadline)) {
               if (job.cancelled) return { cancelled: true };
               res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
             } else if (!job.cancelled) {

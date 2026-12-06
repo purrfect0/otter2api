@@ -489,3 +489,186 @@ test('worker prioritizes seed_thread_url and /chat_sessions work_session over /h
   assert.ok(!explicit.navUrls.includes('https://otter.ai/home'));
   assert.deepEqual(explicit.sidebarOpts[0], { url: seedThread, opts: { waitCleanShell: true } });
 });
+
+test('worker recovers from poisoned classic tab using a fresh tab for workSeed, handles M1/M2/M3 fallback & cancel races', async t => {
+  const seedThread = 'https://otter.ai/otter-chat?threadUUID=12121212-1212-4212-8212-121212121212';
+  const apiFallbackUuid = '99999999-9999-4999-8999-999999999999';
+  const apiFallbackThread = `https://otter.ai/otter-chat?threadUUID=${apiFallbackUuid}`;
+  const outThread1 = 'https://otter.ai/otter-chat?threadUUID=34343434-3434-4434-8434-343434343434';
+  const outThread2 = 'https://otter.ai/otter-chat?threadUUID=56565656-5656-4656-8656-565656565656';
+  const outThread3 = 'https://otter.ai/otter-chat?threadUUID=78787878-7878-4878-8878-787878787878';
+  const outThread4 = 'https://otter.ai/otter-chat?threadUUID=aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+
+  const directory = await mkdtemp(join(tmpdir(), 'otter2api-worker-freshtab-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await cp(new URL('../extension/', import.meta.url), directory, { recursive: true });
+  await writeFile(join(directory, 'package.json'), '{"type":"module"}');
+  await writeFile(join(directory, 'pairing.js'), 'export const endpoint = "ws://local/worker", token = "test";');
+
+  const outbound = [];
+  const opened = [];
+  const removed = [];
+  const tabs = new Map();
+  let nextTabId = 0;
+  let socket;
+  let failSeedRecovery = false;
+  let fastPathInterfaceError = false;
+  let deferTabCreate = null;
+  let activeOutThread = outThread1;
+  const ignored = { addListener() {} };
+
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes('/chat_sessions')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          sessions: [{ thread_uuid: apiFallbackUuid, scope: 'user_session' }],
+        }),
+      };
+    }
+    return { ok: false, status: 404 };
+  });
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    send(data) { outbound.push(JSON.parse(data)); }
+    receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
+  };
+  globalThis.chrome = {
+    action: { setBadgeText: async () => {}, setTitle: async () => {}, onClicked: ignored },
+    alarms: { create: async () => {}, onAlarm: ignored },
+    runtime: { onStartup: ignored, onInstalled: ignored },
+    tabs: {
+      onUpdated: ignored,
+      create: async ({ url, active }) => {
+        if (deferTabCreate) {
+          await new Promise(resolve => { deferTabCreate = resolve; });
+        }
+        const id = ++nextTabId;
+        const tab = { id, url, status: 'complete', poisoned: url === 'https://otter.ai/otter-chat', workReady: false };
+        tabs.set(id, tab);
+        opened.push({ id, url, active });
+        return { id };
+      },
+      get: async id => {
+        const tab = tabs.get(id);
+        return tab ? { id: tab.id, status: tab.status, url: tab.url } : null;
+      },
+      update: async (id, opts) => {
+        const tab = tabs.get(id);
+        if (tab && opts?.url) tab.url = opts.url;
+        return { id };
+      },
+      remove: async id => {
+        removed.push(id);
+        tabs.delete(id);
+      },
+    },
+    scripting: {
+      executeScript: async ({ target, func }) => {
+        const tab = tabs.get(target.tabId);
+        if (!tab) return [{ result: { code: 'otter_interface' } }];
+        if (func.name === 'runInOtter') {
+          if (fastPathInterfaceError && tab.workReady) {
+            fastPathInterfaceError = false;
+            return [{ result: { code: 'otter_interface' } }];
+          }
+          if (tab.poisoned || !tab.workReady) return [{ result: { code: 'otter_classic_shell' } }];
+          return [{ result: { submitted: true } }];
+        }
+        if (func.name === 'triggerSidebarAiChat') {
+          if (tab.poisoned) {
+            tab.url = 'https://otter.ai/otter-chat';
+            return [{ result: { clicked: true } }];
+          }
+          if (failSeedRecovery && tab.url !== 'https://otter.ai/home') {
+            return [{ result: { clicked: false } }];
+          }
+          if (tab.url === seedThread || tab.url === outThread1 || tab.url === outThread2 || tab.url === apiFallbackThread || tab.url === 'https://otter.ai/home') {
+            tab.url = 'https://otter.ai/otter-chat';
+            tab.workReady = true;
+            return [{ result: { clicked: true } }];
+          }
+          return [{ result: { clicked: false } }];
+        }
+        if (func.name === 'readOtterRun') {
+          return [{ result: { text: `Answer ${activeOutThread}`, thread_url: activeOutThread } }];
+        }
+        return [{ result: true }];
+      },
+    },
+  };
+  t.after(() => {
+    globalThis.WebSocket = originalSocket;
+    delete globalThis.chrome;
+  });
+
+  await import(pathToFileURL(join(directory, 'worker.js')).href);
+  socket.onopen();
+  socket.receive({ type: 'ready' });
+
+  const runJob = async (id, outUrl, { omitSeed = false } = {}) => {
+    activeOutThread = outUrl;
+    const start = outbound.length;
+    socket.receive({
+      type: 'run',
+      mode: 'work',
+      id,
+      prompt: `Prompt ${id}`,
+      ...(omitSeed ? {} : { seed_thread_url: seedThread }),
+      timeout_ms: 285_000,
+    });
+    for (let i = 0; i < 80; i++) {
+      const reply = outbound.slice(start).find(m => m.id === id && (m.type === 'result' || m.type === 'error'));
+      if (reply) return reply;
+      await setImmediate();
+    }
+    assert.fail(`Timed out waiting for ${id}`);
+  };
+
+  // Job 1: /otter-chat (tab 1, poisoned) -> fresh tab 2 (seedThread) -> poisoned tab 1 removed, tab 2 succeeds
+  const res1 = await runJob('j1', outThread1);
+  assert.equal(res1.type, 'result', `expected result for j1, got ${JSON.stringify(res1)}`);
+  assert.deepEqual(opened.map(t => t.url), ['https://otter.ai/otter-chat', seedThread]);
+  assert.ok(removed.includes(1) && removed.includes(2));
+
+  // Job 2: fast-path hits pre-submit otter_interface on outThread1 -> marks badSeed, skips CHAT, tries alternate seedThread & succeeds
+  fastPathInterfaceError = true;
+  const openedBeforeJ2 = opened.length;
+  const res2 = await runJob('j2', outThread2);
+  assert.equal(res2.type, 'result', `expected result for j2, got ${JSON.stringify(res2)}`);
+  assert.deepEqual(opened.slice(openedBeforeJ2).map(t => t.url), [outThread1, seedThread]);
+
+  // Job 3: all seeds fail -> skips already-poisoned CHAT, falls back through seedThread -> /home & succeeds
+  failSeedRecovery = true;
+  const openedBeforeJ3 = opened.length;
+  const res3 = await runJob('j3', outThread3);
+  assert.equal(res3.type, 'result', `expected result for j3, got ${JSON.stringify(res3)}`);
+  assert.deepEqual(
+    opened.slice(openedBeforeJ3).map(t => t.url),
+    [outThread2, seedThread, 'https://otter.ai/home'],
+  );
+
+  // Job 4: omitSeed + outThread3 fails -> falls back via /chat_sessions (user_session row!) -> /home cleanly
+  const openedBeforeJ4 = opened.length;
+  const res4 = await runJob('j4', outThread4, { omitSeed: true });
+  assert.equal(res4.type, 'result', `expected result for j4, got ${JSON.stringify(res4)}`);
+  assert.deepEqual(
+    opened.slice(openedBeforeJ4).map(t => t.url),
+    [outThread3, apiFallbackThread, 'https://otter.ai/home'],
+  );
+
+  // Cancel during pending tabs.create removes newly created tab cleanly without leaking
+  deferTabCreate = true;
+  socket.receive({ type: 'run', mode: 'work', id: 'j-cancel', prompt: 'Cancel during create', seed_thread_url: outThread4, timeout_ms: 285_000 });
+  for (let i = 0; i < 10 && typeof deferTabCreate !== 'function'; i++) await setImmediate();
+  const createdBeforeCancel = nextTabId;
+  socket.receive({ type: 'cancel', id: 'j-cancel' });
+  deferTabCreate();
+  for (let i = 0; i < 20; i++) await setImmediate();
+  assert.ok(removed.includes(createdBeforeCancel + 1), 'cancelling during chrome.tabs.create must close the newly opened tab');
+});
