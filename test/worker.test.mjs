@@ -47,6 +47,7 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
     },
     scripting: {
       executeScript: options => {
+        if (options.func?.name === 'cancelOtterRun') return Promise.resolve([{ result: true }]);
         argumentsByRun.push(options.args);
         injectionOptions.push(options.injectImmediately);
         injections++;
@@ -73,6 +74,7 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
   assert.equal(outbound[0].supports_progress, true);
   assert.equal(outbound[0].supports_work, true);
   assert.equal(outbound[0].supports_concurrent_reads, true);
+  assert.equal(outbound[0].supports_files, true);
   assert.equal(outbound[0].max_concurrency, 4);
   socket.receive({ type: 'ready' });
   socket.receive({ type: 'run', id: 'legacy', prompt: 'Old gateway.', timeout_ms: 285_000 });
@@ -212,6 +214,7 @@ test('worker executes up to 4 parallel jobs across separate tabs and rejects a 5
   let updated;
   const ignored = { addListener() {} };
   t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 404 }));
   const originalSocket = globalThis.WebSocket;
   globalThis.WebSocket = class {
     static OPEN = 1;
@@ -284,4 +287,205 @@ test('worker executes up to 4 parallel jobs across separate tabs and rejects a 5
   socket.receive({ type: 'cancel', id: 'job-6' });
   for (let tick = 0; tick < 10; tick++) await setImmediate();
   assert.deepEqual(removed.sort((a, b) => a - b), [1, 2, 3, 4, 5]);
+});
+
+test('worker verifies Work shell before pulling file chunks over WebSocket and recovers once from classic shell', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'otter2api-worker-files-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await cp(new URL('../extension/', import.meta.url), directory, { recursive: true });
+  await writeFile(join(directory, 'package.json'), '{"type":"module"}');
+  await writeFile(join(directory, 'pairing.js'), 'export const endpoint = "ws://local/worker", token = "test", activateTabs = true;');
+
+  const outbound = [];
+  const calls = [];
+  let tabUrl = 'https://otter.ai/otter-chat';
+  let socket;
+  let recovered = false;
+  const ignored = { addListener() {} };
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 404 }));
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    send(data) {
+      const msg = JSON.parse(data);
+      outbound.push(msg);
+      if (msg.type === 'file_chunk_req') {
+        socket.receive({ type: 'file_chunk_res', req_id: msg.req_id, data_b64: Buffer.from('PNG_BYTES').toString('base64'), bytes: 9, eof: true });
+      }
+    }
+    receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
+  };
+  globalThis.chrome = {
+    action: { setBadgeText: async () => {}, setTitle: async () => {}, onClicked: ignored },
+    alarms: { create: async () => {}, onAlarm: ignored },
+    runtime: { onStartup: ignored, onInstalled: ignored },
+    tabs: {
+      onUpdated: ignored,
+      create: async ({ url }) => { tabUrl = url; return { id: 10 }; },
+      get: async () => ({ id: 10, status: 'complete', url: tabUrl }),
+      update: async (id, opts) => { if (opts?.url) tabUrl = opts.url; return { id }; },
+      remove: async () => {},
+    },
+    scripting: {
+      executeScript: async ({ func, args }) => {
+        calls.push({ fn: func.name, args });
+        if (func.name === 'runInOtter') {
+          if (args[4]?.prepareOnly) {
+            if (!recovered) return [{ result: { code: 'otter_classic_shell' } }];
+            return [{ result: { ready: true } }];
+          }
+          if (args[4]?.expectFiles === 1) return [{ result: { submitted: true } }];
+          return [{ result: { code: 'unexpected' } }];
+        }
+        if (func.name === 'triggerSidebarAiChat') {
+          recovered = true;
+          tabUrl = 'https://otter.ai/otter-chat';
+          return [{ result: { clicked: true } }];
+        }
+        if (func.name === 'readOtterRun') {
+          return [{ result: { text: 'Vision answer!', thread_url: 'https://otter.ai/otter-chat?threadUUID=cccccccc-cccc-4ccc-8ccc-cccccccccccc' } }];
+        }
+        return [{ result: true }];
+      },
+    },
+  };
+  t.after(() => {
+    globalThis.WebSocket = originalSocket;
+    delete globalThis.chrome;
+  });
+
+  await import(pathToFileURL(join(directory, 'worker.js')).href);
+  socket.onopen();
+  socket.receive({ type: 'ready' });
+  socket.receive({
+    type: 'run',
+    mode: 'work',
+    id: 'file-job-1',
+    prompt: 'Describe screenshot.',
+    timeout_ms: 285_000,
+    files: [{ id: 'f1', name: 'screen.png', mime: 'image/png', size: 9 }],
+  });
+
+  const deadline = Date.now() + 2_000;
+  while (!outbound.some(m => m.id === 'file-job-1' && m.type === 'result')) {
+    assert.ok(Date.now() < deadline, 'Expected file-job-1 result');
+    await setImmediate();
+  }
+  const stageIdx = calls.findIndex(c => c.fn === 'stageFileChunk');
+  const navIdx = calls.findIndex(c => c.fn === 'triggerSidebarAiChat');
+  assert.ok(navIdx !== -1 && stageIdx > navIdx, 'file chunks are only pulled AFTER classic shell recovery confirms Work mode');
+  const res = outbound.find(m => m.id === 'file-job-1' && m.type === 'result');
+  assert.equal(res.text, 'Vision answer!');
+});
+
+test('worker prioritizes seed_thread_url and /chat_sessions work_session over /home even on loading tabs', async t => {
+  const seedThread = 'https://otter.ai/otter-chat?threadUUID=dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const apiWorkUuid = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const apiWorkThread = `https://otter.ai/otter-chat?threadUUID=${apiWorkUuid}`;
+  const outThread = 'https://otter.ai/otter-chat?threadUUID=eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+
+  async function runColdSeedScenario({ useExplicitSeed }) {
+    const directory = await mkdtemp(join(tmpdir(), 'otter2api-worker-thread-seed-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    await cp(new URL('../extension/', import.meta.url), directory, { recursive: true });
+    await writeFile(join(directory, 'package.json'), '{"type":"module"}');
+    await writeFile(join(directory, 'pairing.js'), 'export const endpoint = "ws://local/worker", token = "test";');
+
+    const outbound = [];
+    const navUrls = [];
+    const sidebarOpts = [];
+    let tabUrl = 'https://otter.ai/otter-chat';
+    let socket;
+    let usedWorkSeed = false;
+    const ignored = { addListener() {} };
+    t.mock.method(globalThis, 'setInterval', () => undefined);
+    const fetchMock = t.mock.method(globalThis, 'fetch', async url => {
+      if (String(url).includes('/chat_sessions')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sessions: [
+              { thread_uuid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', scope: 'user_session' },
+              { thread_uuid: apiWorkUuid, scope: 'work_session' },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+    const originalSocket = globalThis.WebSocket;
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { socket = this; }
+      send(data) { outbound.push(JSON.parse(data)); }
+      receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
+    };
+    globalThis.chrome = {
+      action: { setBadgeText: async () => {}, setTitle: async () => {}, onClicked: ignored },
+      alarms: { create: async () => {}, onAlarm: ignored },
+      runtime: { onStartup: ignored, onInstalled: ignored },
+      tabs: {
+        onUpdated: ignored,
+        create: async ({ url }) => { tabUrl = url; navUrls.push(url); return { id: 20 }; },
+        // Live Otter tabs remain status='loading' (readyState='interactive')
+        get: async () => ({ id: 20, status: 'loading', url: tabUrl }),
+        update: async (id, opts) => { if (opts?.url) { tabUrl = opts.url; navUrls.push(opts.url); } return { id }; },
+        remove: async () => {},
+      },
+      scripting: {
+        executeScript: async ({ func, args }) => {
+          if (func.name === 'runInOtter') {
+            if (!usedWorkSeed) return [{ result: { code: 'otter_classic_shell' } }];
+            return [{ result: { submitted: true } }];
+          }
+          if (func.name === 'triggerSidebarAiChat') {
+            sidebarOpts.push({ url: tabUrl, opts: args[1] ?? null });
+            if (tabUrl === seedThread || tabUrl === apiWorkThread) usedWorkSeed = true;
+            tabUrl = 'https://otter.ai/otter-chat';
+            return [{ result: { clicked: true } }];
+          }
+          if (func.name === 'readOtterRun') {
+            return [{ result: { text: 'Recovered via work seed', thread_url: outThread } }];
+          }
+          return [{ result: true }];
+        },
+      },
+    };
+    try {
+      await import(pathToFileURL(join(directory, 'worker.js')).href);
+      socket.onopen();
+      socket.receive({ type: 'ready' });
+      socket.receive({
+        type: 'run',
+        mode: 'work',
+        id: useExplicitSeed ? 'seed-job' : 'discover-job',
+        prompt: 'Need Work.',
+        ...(useExplicitSeed ? { seed_thread_url: seedThread } : {}),
+        timeout_ms: 285_000,
+      });
+      for (let i = 0; i < 80 && !outbound.some(m => m.type === 'result'); i++) await setImmediate();
+      return { result: outbound.find(m => m.type === 'result'), navUrls, sidebarOpts };
+    } finally {
+      fetchMock.mock.restore();
+      globalThis.WebSocket = originalSocket;
+      delete globalThis.chrome;
+    }
+  }
+
+  const discovered = await runColdSeedScenario({ useExplicitSeed: false });
+  assert.equal(discovered.result?.text, 'Recovered via work seed');
+  assert.ok(discovered.navUrls.includes(apiWorkThread), 'discovers work_session via /chat_sessions when no seed_thread_url is present');
+  assert.ok(!discovered.navUrls.includes('https://otter.ai/home'), 'skips broken /home when work_session seed succeeds');
+  assert.deepEqual(discovered.sidebarOpts[0], { url: apiWorkThread, opts: { waitCleanShell: true } });
+
+  const explicit = await runColdSeedScenario({ useExplicitSeed: true });
+  assert.equal(explicit.result?.text, 'Recovered via work seed');
+  assert.ok(explicit.navUrls.includes(seedThread), 'uses explicit seed_thread_url from gateway BEFORE /home or /chat_sessions');
+  assert.ok(!explicit.navUrls.includes('https://otter.ai/home'));
+  assert.deepEqual(explicit.sidebarOpts[0], { url: seedThread, opts: { waitCleanShell: true } });
 });

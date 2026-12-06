@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -141,4 +141,35 @@ test('serializes turns per conversation_key while dispatching other agents in fa
   assert.equal(run6.job_id, b2.job_id);
   assert.equal(run6.otter_thread_url, urlB);
   assert.equal(a3.status, 'queued');
+});
+
+test('latestWorkThread returns newest ready_for_review thread URL and falls back to conversations/work', t => {
+  const dir = temporaryStore(t);
+  let clock = 1_800_000_000_000;
+  const jobs = createJobStore(dir, { now: () => clock });
+  assert.equal(jobs.latestWorkThread(), undefined);
+
+  const olderUrl = 'https://otter.ai/otter-chat?threadUUID=11111111-1111-4111-8111-111111111111';
+  const newerUrl = 'https://otter.ai/otter-chat?threadUUID=22222222-2222-4222-8222-222222222222';
+  const j1 = jobs.submit({ prompt: 'Old', source_urls: [], conversation_key: 'antigravity:old' }).job;
+  const r1 = jobs.takeNext();
+  clock += 1000;
+  jobs.complete(r1, { answer: 'A1', otter_thread_url: olderUrl });
+  assert.equal(jobs.latestWorkThread(), olderUrl);
+
+  const j2 = jobs.submit({ prompt: 'New', source_urls: [], conversation_key: 'antigravity:new' }).job;
+  const r2 = jobs.takeNext();
+  clock += 1000;
+  jobs.complete(r2, { answer: 'A2', otter_thread_url: newerUrl });
+  assert.equal(jobs.latestWorkThread(), newerUrl);
+
+  // Also test fallback to conversations/work/ on a fresh store with no terminal job records
+  const fallbackDir = temporaryStore(t);
+  const convDir = join(fallbackDir, 'conversations', 'work');
+  mkdirSync(convDir, { recursive: true });
+  const convUrl = 'https://otter.ai/otter-chat?threadUUID=33333333-3333-4333-8333-333333333333';
+  writeFileSync(join(convDir, 'saved.json'), JSON.stringify(convUrl));
+  const fallbackStore = createJobStore(fallbackDir);
+  assert.equal(fallbackStore.latestWorkThread(), convUrl);
+  assert.ok(j1.job_id && j2.job_id);
 });

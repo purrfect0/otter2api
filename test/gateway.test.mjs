@@ -612,3 +612,108 @@ test('parallel worker runs up to max_concurrency jobs across agents, serializes 
   assert.equal((await gateway.status(b1.job_id, 1_000)).status, 'ready_for_review');
   assert.equal((await gateway.status(a2.job_id, 1_000)).status, 'ready_for_review');
 });
+
+test('stages local files for POST /v1/jobs, streams chunks over WebSocket, cleans staging, and enforces idempotency', async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-gateway-files-'));
+  const assetDir = await mkdtemp(join(tmpdir(), 'otter2api-gateway-assets-'));
+  t.after(async () => {
+    await rm(jobsDir, { recursive: true, force: true });
+    await rm(assetDir, { recursive: true, force: true });
+  });
+  const imgPath = join(assetDir, 'mockup.png');
+  const payload = Buffer.from('FAKE_PNG_BINARY_CONTENT_123');
+  await writeFile(imgPath, payload);
+
+  const gateway = await start(t, { jobsDir });
+  const worker = gateway.connect();
+  await once(worker, 'open');
+  const ready = once(worker, 'message');
+  const inbound = [];
+  worker.on('message', raw => inbound.push(JSON.parse(raw)));
+  worker.send(JSON.stringify({
+    type: 'hello',
+    token: workerToken,
+    supports_threads: true,
+    supports_progress: true,
+    supports_work: true,
+    supports_concurrent_reads: true,
+    supports_files: true,
+    max_concurrency: 2,
+    max_timeout_ms: 900_000,
+  }));
+  assert.equal(JSON.parse((await ready)[0]).type, 'ready');
+
+  const health = await (await fetch(`${gateway.base}/health`, { headers: gateway.headers })).json();
+  assert.equal(health.browser_files_ready, true);
+
+  const subRes = await gateway.submit({
+    prompt: 'Inspect mockup.',
+    files: [imgPath],
+    request_id: 'upload-req-1',
+    conversation_key: 'antigravity:design',
+  });
+  assert.equal(subRes.status, 202);
+  const sub = await subRes.json();
+  assert.deepEqual(sub.attachments, [{ name: 'mockup.png', mime: 'image/png', size: payload.length }]);
+
+  const deadline = Date.now() + 2_000;
+  while (!inbound.some(m => m.type === 'run')) {
+    assert.ok(Date.now() < deadline);
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const runCmd = inbound.find(m => m.type === 'run');
+  assert.deepEqual(runCmd.files, [{ id: 'f1', name: 'mockup.png', mime: 'image/png', size: payload.length }]);
+
+  // Repeat with exact same file & prompt -> idempotent 200 hit
+  const replay = await gateway.submit({
+    prompt: 'Inspect mockup.',
+    files: [imgPath],
+    request_id: 'upload-req-1',
+    conversation_key: 'antigravity:design',
+  });
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).job_id, sub.job_id);
+
+  // Pull chunk over WS
+  worker.send(JSON.stringify({ type: 'file_chunk_req', req_id: 'c1', id: runCmd.id, file_id: 'f1', offset: 0 }));
+  while (!inbound.some(m => m.type === 'file_chunk_res')) {
+    assert.ok(Date.now() < deadline);
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const chunkRes = inbound.find(m => m.type === 'file_chunk_res');
+  assert.equal(chunkRes.req_id, 'c1');
+  assert.equal(chunkRes.eof, true);
+  assert.equal(chunkRes.bytes, payload.length);
+  assert.deepEqual(Buffer.from(chunkRes.data_b64, 'base64'), payload);
+
+  // Complete job and verify staged directory was removed
+  const thread = 'https://otter.ai/otter-chat?threadUUID=12345678-1234-4123-8123-123456789012';
+  worker.send(JSON.stringify({ type: 'result', id: runCmd.id, text: 'Header looks misaligned.', thread_url: thread }));
+  const done = await gateway.status(sub.job_id, 1_000);
+  assert.equal(done.status, 'ready_for_review');
+
+  await new Promise(r => setTimeout(r, 50));
+  const uploadEntries = await import('node:fs/promises').then(fs => fs.readdir(join(jobsDir, 'uploads')));
+  assert.deepEqual(uploadEntries, []);
+
+  // Modifying file with same request_id triggers 409 idempotency_conflict
+  await writeFile(imgPath, Buffer.from('CHANGED_PNG'));
+  const modifiedConflict = await gateway.submit({
+    prompt: 'Inspect mockup.',
+    files: [imgPath],
+    request_id: 'upload-req-1',
+    conversation_key: 'antigravity:design',
+  });
+  assert.equal(modifiedConflict.status, 409);
+
+  // Worker without supports_files rejects file jobs cleanly
+  worker.close();
+  await once(worker, 'close');
+  const oldWorker = await connectWorker(gateway, true, true, true);
+  const unsupported = await (await gateway.submit({ prompt: 'Old worker upload', files: [imgPath] })).json();
+  const failedOld = await gateway.status(unsupported.job_id, 1_000);
+  assert.equal(failedOld.status, 'failed');
+  assert.equal(failedOld.submitted, false);
+  assert.equal(failedOld.error.code, 'browser_upgrade_required');
+  oldWorker.close();
+});

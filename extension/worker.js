@@ -1,14 +1,19 @@
-import { JOB_TIMEOUT_MS, MAX_CONCURRENT_JOBS, threadUrl, validUuid } from './chat-contract.js';
+import { JOB_TIMEOUT_MS, MAX_CONCURRENT_JOBS, UPLOAD_CHUNK_BYTES, threadUrl, validUuid } from './chat-contract.js';
 import { monitorResponse } from './browser-run.js';
-import { readOtterRun, runInOtter } from './otter.js';
+import {
+  cancelOtterRun, clearStagedFiles, readOtterRun, runInOtter, stageFileChunk, triggerNewChatButton, triggerSidebarAiChat,
+} from './otter.js';
 import * as pairing from './pairing.js';
 
+const HOME = 'https://otter.ai/home';
 const CHAT = 'https://otter.ai/otter-chat';
 const activeReads = new Map();
 const activeJobs = new Map();
+const pendingChunks = new Map();
 let submitChain = Promise.resolve();
 let connection;
 let retry;
+let lastWorkThread = null;
 
 function withSubmitGate(job, fn) {
   const previous = submitChain;
@@ -105,7 +110,38 @@ async function removeTab(tabId) {
 function cancel(job) {
   job.cancelled = true;
   activeJobs.delete(job.id);
+  for (const [reqId, pending] of pendingChunks.entries()) {
+    if (pending.jobId === job.id) {
+      pendingChunks.delete(reqId);
+      pending.reject(new Error('cancelled'));
+    }
+  }
+  if (job.tabId !== undefined && !job.readOnly && !job.submitted) {
+    chrome.scripting?.executeScript?.({ target: { tabId: job.tabId }, func: cancelOtterRun, args: [job.id] })?.catch?.(() => {});
+  }
   job.stopWaiting?.();
+}
+
+function requestFileChunk(socket, job, fileId, offset) {
+  const p = new Promise((resolve, reject) => {
+    if (job.cancelled || socket.readyState !== WebSocket.OPEN) {
+      reject(new Error('offline'));
+      return;
+    }
+    const reqId = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      pendingChunks.delete(reqId);
+      reject(new Error('chunk_timeout'));
+    }, 15_000);
+    pendingChunks.set(reqId, {
+      jobId: job.id,
+      resolve: data => { clearTimeout(timer); resolve(data); },
+      reject: err => { clearTimeout(timer); reject(err); },
+    });
+    send(socket, { type: 'file_chunk_req', req_id: reqId, id: job.id, file_id: fileId, offset });
+  });
+  p.catch(() => {});
+  return p;
 }
 
 function announceThread(job, url) {
@@ -113,6 +149,7 @@ function announceThread(job, url) {
   const thread = threadUrl(url);
   if (!thread) return;
   job.thread = thread;
+  if (!job.readOnly) lastWorkThread = thread;
   send(job.socket, { type: 'thread', id: job.id, thread_url: thread });
 }
 
@@ -144,9 +181,85 @@ async function otterLoaded(job) {
   return 'otter_unavailable';
 }
 
+async function waitTabPath(job, predicate, timeoutMs = 15_000) {
+  const until = Math.min(job.deadline, Date.now() + timeoutMs);
+  while (!job.cancelled && Date.now() < until) {
+    const tab = await chrome.tabs.get(job.tabId);
+    if (!tab.pendingUrl && tab.url?.startsWith('https://otter.ai/')) {
+      const url = new URL(tab.url);
+      if (predicate(tab, url)) return tab;
+    }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  return null;
+}
+
+async function discoverWorkThread(preferredSeed) {
+  const seed = lastWorkThread ?? threadUrl(preferredSeed);
+  if (seed) return seed;
+  if (typeof fetch !== 'function') return null;
+  try {
+    const signal = globalThis.AbortSignal?.timeout ? globalThis.AbortSignal.timeout(5_000) : undefined;
+    const res = await fetch('https://otter.ai/forward/api/v1/chat_sessions?limit=100', {
+      credentials: 'include',
+      ...(signal ? { signal } : {}),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+    const match = sessions.find(s => s?.scope === 'work_session' && validUuid(s?.thread_uuid));
+    if (!match) return null;
+    const found = `https://otter.ai/otter-chat?threadUUID=${match.thread_uuid.toLowerCase()}`;
+    lastWorkThread = found;
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+async function recoverClassicShell(job, inject, seedUrl = HOME) {
+  await chrome.tabs.update(job.tabId, { url: seedUrl, ...(pairing.activateTabs === true ? { active: true } : {}) });
+  const isHome = seedUrl === HOME;
+  const ready = await waitTabPath(
+    job,
+    (tab, url) => (isHome ? url.pathname === '/home' : threadUrl(tab.url) === seedUrl),
+    15_000,
+  );
+  if (job.cancelled || !ready) return false;
+  const clickRes = await inject(triggerSidebarAiChat, [job.deadline, isHome ? null : { waitCleanShell: true }]);
+  if (job.cancelled || !clickRes?.clicked) return false;
+  let chatTab = await waitTabPath(
+    job,
+    (_, url) => url.pathname === '/otter-chat' && (isHome || !url.searchParams.has('threadUUID')),
+    isHome ? 15_000 : 8_000,
+  );
+  if (!isHome && !chatTab && !job.cancelled) {
+    const onChat = await waitTabPath(job, (_, url) => url.pathname === '/otter-chat', 1_000);
+    if (onChat) {
+      await inject(triggerNewChatButton, [job.deadline]);
+      if (job.cancelled) return false;
+      chatTab = await waitTabPath(job, (_, url) => url.pathname === '/otter-chat' && !url.searchParams.has('threadUUID'), 6_000);
+    }
+    if (!chatTab) return false;
+  }
+  if (job.cancelled || !chatTab) return false;
+  if (isHome && new URL(chatTab.url).searchParams.has('threadUUID')) {
+    await inject(triggerNewChatButton, [job.deadline]);
+    if (job.cancelled) return false;
+    chatTab = await waitTabPath(job, (_, url) => url.pathname === '/otter-chat' && !url.searchParams.has('threadUUID'), 6_000);
+    if (!chatTab) return false;
+  }
+  const err = await otterLoaded(job);
+  return !err;
+}
+
 async function execute(socket, message) {
-  const { id, prompt, timeout_ms, thread_url, query_message_uuid: queryMessageUuid, prompt_sha256: promptSha256 } = message;
+  const {
+    id, prompt, timeout_ms, thread_url, seed_thread_url: seedThreadUrl,
+    query_message_uuid: queryMessageUuid, prompt_sha256: promptSha256, files,
+  } = message;
   const readOnly = message.type === 'fetch_thread';
+  const attachedFiles = !readOnly && Array.isArray(files) ? files : [];
   if (activeJobs.size >= MAX_CONCURRENT_JOBS || activeJobs.has(id)) {
     send(socket, { type: 'error', id, code: 'browser_busy' });
     return;
@@ -167,7 +280,9 @@ async function execute(socket, message) {
     send(socket, { type: 'error', id, code: 'otter_thread_unavailable' });
     return;
   }
-  const job = { id, socket, requestedThread, deadline: Date.now() + timeout_ms, cancelled: false };
+  const validSeed = threadUrl(seedThreadUrl);
+  if (!readOnly && validSeed && !lastWorkThread) lastWorkThread = validSeed;
+  const job = { id, socket, requestedThread, readOnly, deadline: Date.now() + timeout_ms, cancelled: false };
   activeJobs.set(id, job);
   let reply;
   let sentSubmitted = false;
@@ -192,7 +307,7 @@ async function execute(socket, message) {
   };
   try {
     report('opening_chat');
-    const openAndSubmit = async () => {
+    const runReadOnly = async () => {
       const tab = await chrome.tabs.create({ url: requestedThread ?? CHAT, active: pairing.activateTabs === true });
       job.tabId = tab.id;
       if (job.cancelled) return { cancelled: true };
@@ -200,20 +315,100 @@ async function execute(socket, message) {
       if (job.cancelled || error === 'cancelled') return { cancelled: true };
       if (error) return { error };
       job.thread = requestedThread ?? undefined;
-      if (!readOnly && pairing.activateTabs === true) {
-        await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
-      }
       report('preparing_message');
-      const runOptions = readOnly && (queryMessageUuid || promptSha256)
+      const runOptions = queryMessageUuid || promptSha256
         ? { ...(queryMessageUuid ? { queryMessageUuid } : {}), ...(promptSha256 ? { promptSha256 } : {}) }
         : null;
-      const submitResult = await inject(runInOtter, [readOnly ? null : prompt, job.deadline, requestedThread, id, runOptions]);
-      return { result: submitResult };
+      return { result: await inject(runInOtter, [null, job.deadline, requestedThread, id, runOptions]) };
     };
 
-    const stage = readOnly
-      ? await openAndSubmit()
-      : await Promise.race([withSubmitGate(job, openAndSubmit), stopped.then(() => ({ cancelled: true }))]);
+    const runPromptJob = async () => {
+      let recoveredClassic = false;
+      const runOptions = attachedFiles.length > 0 ? { prepareOnly: true } : null;
+      const prepStage = await Promise.race([withSubmitGate(job, async () => {
+        const tab = await chrome.tabs.create({ url: requestedThread ?? CHAT, active: pairing.activateTabs === true });
+        job.tabId = tab.id;
+        if (job.cancelled) return { cancelled: true };
+        const error = await Promise.race([otterLoaded(job), stopped.then(() => 'cancelled')]);
+        if (job.cancelled || error === 'cancelled') return { cancelled: true };
+        if (error) return { error };
+        job.thread = requestedThread ?? undefined;
+        if (pairing.activateTabs === true) {
+          await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
+        }
+        report('preparing_message');
+        let res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+        if (res?.code === 'otter_classic_shell' && !requestedThread && !recoveredClassic && !job.cancelled) {
+          recoveredClassic = true;
+          const workSeed = await discoverWorkThread(seedThreadUrl);
+          if (job.cancelled) return { cancelled: true };
+          if (workSeed) {
+            if (await recoverClassicShell(job, inject, workSeed)) {
+              if (job.cancelled) return { cancelled: true };
+              res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+            } else if (workSeed === lastWorkThread) {
+              lastWorkThread = null;
+            }
+          }
+          if (res?.code === 'otter_classic_shell' && !job.cancelled) {
+            if (await recoverClassicShell(job, inject, HOME)) {
+              if (job.cancelled) return { cancelled: true };
+              res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+            } else if (!job.cancelled) {
+              return { error: 'otter_work_unavailable' };
+            }
+          }
+          if (job.cancelled) return { cancelled: true };
+          if (res?.code === 'otter_classic_shell') return { error: 'otter_work_unavailable' };
+        }
+        return { result: res };
+      }), stopped.then(() => ({ cancelled: true }))]);
+
+      if (job.cancelled || prepStage?.cancelled || prepStage?.error) return prepStage;
+      if (attachedFiles.length === 0 || !prepStage?.result?.ready) return prepStage;
+
+      // Stream files over WS outside submitGate so parallel slots never wait on disk/IO
+      report('uploading_files');
+      for (let i = 0; i < attachedFiles.length; i++) {
+        const file = attachedFiles[i];
+        let offset = 0;
+        let isFirst = true;
+        let lastHeartbeat = Date.now();
+        while (!job.cancelled) {
+          const chunk = await Promise.race([
+            requestFileChunk(socket, job, file.id, offset),
+            stopped.then(() => null),
+          ]);
+          if (job.cancelled || !chunk) return { cancelled: true };
+          if (chunk.error) return { error: 'otter_upload_failed' };
+          const stepBytes = Number.isInteger(chunk.bytes)
+            ? chunk.bytes
+            : Math.min(UPLOAD_CHUNK_BYTES, Math.max(0, file.size - offset));
+          if (stepBytes <= 0 && !chunk.eof) return { error: 'otter_upload_failed' };
+          offset += stepBytes;
+          const isLast = Boolean(chunk.eof) || offset >= file.size;
+          await inject(stageFileChunk, [id, i, file.name, file.mime, chunk.data_b64, isFirst, isLast]);
+          isFirst = false;
+          if (Date.now() - lastHeartbeat >= 4_000) {
+            lastHeartbeat = Date.now();
+            report('uploading_files');
+          }
+          if (isLast) break;
+        }
+      }
+      if (job.cancelled) return { cancelled: true };
+
+      return Promise.race([withSubmitGate(job, async () => {
+        if (pairing.activateTabs === true) {
+          await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
+        }
+        report('uploading_files');
+        const submitResult = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, { expectFiles: attachedFiles.length }]);
+        return { result: submitResult };
+      }), stopped.then(() => ({ cancelled: true }))]);
+    };
+
+    const stage = readOnly ? await runReadOnly() : await runPromptJob();
     if (job.cancelled || stage?.cancelled) return;
     if (stage?.error) {
       reply = { type: 'error', id, code: stage.error };
@@ -235,6 +430,11 @@ async function execute(socket, message) {
         });
       }
       if (job.cancelled) return;
+      const code = result?.code === 'otter_classic_shell' ? 'otter_work_unavailable' : result?.code;
+      if (!readOnly && result?.text) {
+        const solvedThread = threadUrl(result.thread_url);
+        if (solvedThread) lastWorkThread = solvedThread;
+      }
       reply = result?.text
         ? {
             type: 'result',
@@ -244,16 +444,22 @@ async function execute(socket, message) {
             ...(result.matched_turn ? { matched_turn: true } : {}),
             ...(validUuid(result.query_message_uuid) ? { query_message_uuid: result.query_message_uuid.toLowerCase() } : {}),
           }
-        : { type: 'error', id, code: result?.code ?? 'otter_answer' };
+        : { type: 'error', id, code: code ?? 'otter_answer' };
     }
   } catch {
     reply = { type: 'error', id, code: 'otter_interface' };
   } finally {
     activeJobs.delete(id);
+    if (attachedFiles.length > 0 && job.tabId !== undefined) {
+      await chrome.scripting.executeScript({ target: { tabId: job.tabId }, func: clearStagedFiles, args: [id] }).catch(() => {});
+    }
     const closeFailure = [
       'otter_thread_unavailable',
       'otter_thread_empty',
       'otter_work_unavailable',
+      'otter_classic_shell',
+      'otter_upload_unavailable',
+      'otter_upload_failed',
       'otter_thread_busy',
       'otter_unavailable',
       'otter_remote_error',
@@ -361,6 +567,7 @@ function connect() {
       supports_progress: true,
       supports_work: true,
       supports_concurrent_reads: true,
+      supports_files: true,
     });
     heartbeat = setInterval(() => {
       if (Date.now() - lastResponse > 35_000) socket.close();
@@ -375,6 +582,14 @@ function connect() {
       paired = true;
       badge(true);
     }
+    if (paired && message?.type === 'file_chunk_res' && typeof message.req_id === 'string') {
+      const pending = pendingChunks.get(message.req_id);
+      if (pending) {
+        pendingChunks.delete(message.req_id);
+        pending.resolve(message);
+      }
+      return;
+    }
     if (paired && message?.type === 'run') void execute(socket, message);
     if (paired && message?.type === 'fetch_thread') void handleFetchThread(socket, message);
     if (paired && message?.type === 'cancel') {
@@ -388,6 +603,8 @@ function connect() {
     clearInterval(heartbeat);
     if (connection !== socket) return;
     for (const job of activeJobs.values()) cancel(job);
+    for (const pending of pendingChunks.values()) pending.reject(new Error('offline'));
+    pendingChunks.clear();
     for (const controller of activeReads.values()) controller.abort();
     activeReads.clear();
     connection = undefined;

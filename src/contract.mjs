@@ -1,13 +1,13 @@
 import { z } from 'zod';
-import { JOB_PHASES } from '../extension/chat-contract.js';
+import { JOB_PHASES, MAX_UPLOAD_FILES } from '../extension/chat-contract.js';
 
-export { threadUrl, validUuid } from '../extension/chat-contract.js';
+export { MAX_UPLOAD_FILES, threadUrl, validUuid } from '../extension/chat-contract.js';
 
 export const MAX_PROMPT = 18_000;
 const OTTER_MESSAGE_LIMIT = 10_000;
 export const MAX_ANSWER = 200_000;
 export const MODEL = 'otter';
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 export const MAX_STATUS_WAIT_MS = 25_000;
 
 export class GatewayError extends Error {
@@ -46,6 +46,7 @@ const docLink = z.string().max(800).refine(value => Boolean(normalizeDoc(value))
 const googleDocs = z.array(docLink).max(8).optional();
 const driveLink = z.string().max(800).refine(value => Boolean(normalizeDriveFile(value)), 'Expected a Google Drive file URL');
 const driveFiles = z.array(driveLink).max(8).optional();
+const localFiles = z.array(z.string().trim().min(1).max(1000)).min(1).max(MAX_UPLOAD_FILES).optional();
 const text = z.string().max(MAX_PROMPT);
 const nonemptyText = text.trim().min(1);
 
@@ -53,6 +54,7 @@ export const taskSchema = z.strictObject({
   prompt: nonemptyText.describe('The question or task to send to Otter AI Chat. The complete message, including context and source links, must fit within 10000 UTF-16 code units.'),
   google_docs: googleDocs.describe('Optional Google Docs URLs accessible to Otter’s linked account'),
   drive_files: driveFiles.describe('Optional Google Drive file links for text formats such as TXT, Markdown, or CSV'),
+  files: localFiles.describe('Optional absolute local file paths (up to 10 files, max 25 MiB each / 100 MiB total): PNG, JPG, JPEG, WEBP, PDF, DOCX, PPTX, XLSX, CSV, TXT, MD'),
   context: nonemptyText.optional().describe('Optional text context, including results from tools called by the agent'),
 });
 
@@ -82,6 +84,7 @@ const completionSchema = z.strictObject({
   stream: z.literal(false).optional(),
   google_docs: googleDocs,
   drive_files: driveFiles,
+  files: localFiles,
   context: nonemptyText.optional(),
 });
 
@@ -91,13 +94,23 @@ function sourceUrls(data) {
 
 export function prepareSubmission(body) {
   const { data } = submitSchema.safeParse(body);
-  if (!data) throw new GatewayError(400, 'invalid_request', 'Provide a non-empty prompt, valid source links, and an optional lowercase agent:project conversation_key.');
-  const { request_id, conversation_key, prompt, ...context } = data;
+  if (!data) throw new GatewayError(400, 'invalid_request', 'Provide a non-empty prompt, valid source links, up to 10 local file paths, and an optional lowercase agent:project conversation_key.');
+  const { request_id, conversation_key, prompt, files, ...context } = data;
   return {
     request_id,
     conversation_key,
     source_urls: sourceUrls(context),
+    files: files ?? [],
     prompt: buildPrompt({ messages: [{ role: 'user', content: prompt }], ...context }),
+  };
+}
+
+export function prepareCompletion(body) {
+  const { data } = completionSchema.safeParse(body);
+  if (!data) throw new GatewayError(400, 'invalid_request', 'Use model otter, text messages, and stream false. Use google_docs, drive_files, or files for sources.');
+  return {
+    prompt: buildPrompt(data),
+    files: data.files ?? [],
   };
 }
 

@@ -1,12 +1,17 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
-import { JOB_TIMEOUT_MS, LEGACY_JOB_TIMEOUT_MS, MAX_CONCURRENT_JOBS, THREAD_READ_TIMEOUT_MS } from '../extension/chat-contract.js';
 import {
-  assertOtterPromptLength, buildPrompt, fetchThreadSchema, GatewayError, jobPhaseSchema,
-  MAX_ANSWER, MODEL, prepareSubmission, statusInputSchema, threadUrl, validUuid, VERSION,
+  JOB_TIMEOUT_MS, LEGACY_JOB_TIMEOUT_MS, MAX_CONCURRENT_JOBS, THREAD_READ_TIMEOUT_MS, UPLOAD_CHUNK_BYTES,
+} from '../extension/chat-contract.js';
+import {
+  assertOtterPromptLength, fetchThreadSchema, GatewayError, jobPhaseSchema,
+  MAX_ANSWER, MODEL, prepareCompletion, prepareSubmission, statusInputSchema, threadUrl, validUuid, VERSION,
 } from './contract.mjs';
 import { createJobStore } from './jobs.mjs';
+import { cleanupUploadStage, readStagedChunk, stageFiles } from './uploads.mjs';
 
 const LOOPBACK = '127.0.0.1';
 const MAX_BODY = 256 * 1024;
@@ -22,6 +27,9 @@ const errors = {
   otter_login: [503, 'Sign in to Otter in the browser profile used by Otter2API, or run .\\Start-Headless.cmd -Login for headless mode.'],
   otter_interface: [502, 'The Otter Chat composer or send control could not be used.'],
   otter_work_unavailable: [409, 'Otter Work could not be selected in this browser session. The message was not sent.'],
+  otter_classic_shell: [503, 'Otter loaded the classic chat UI instead of Work mode. The message was not sent.'],
+  otter_upload_unavailable: [409, 'Local file upload is unavailable in this Otter session. The message was not sent.'],
+  otter_upload_failed: [502, 'Otter rejected or failed to process one or more attached files. The message was not sent.'],
   otter_blocked: [502, 'Otter stopped the run or requested an action in its web interface.'],
   otter_remote_error: [502, 'Otter returned an error instead of a completed answer for this turn. Open the chat or retry in a new turn.'],
   otter_answer: [502, 'A complete Otter answer could not be read from the browser.'],
@@ -99,6 +107,7 @@ export function createGateway({
   let workerSupportsProgress = false;
   let workerSupportsWork = false;
   let workerSupportsConcurrentReads = false;
+  let workerSupportsFiles = false;
   let workerMaxConcurrency = 1;
   let workerMaxTimeoutMs = LEGACY_JOB_TIMEOUT_MS;
   let lastWorkerActivityMs = 0;
@@ -107,6 +116,9 @@ export function createGateway({
   let storeFailed = false;
   let closing = false;
   let closePromise;
+  const blockedUploadRoots = jobsDir
+    ? [jobsDir, ...(basename(resolve(jobsDir, '..')) === '.runtime' ? [resolve(jobsDir, '..')] : [])]
+    : [];
 
   function reportStoreError() {
     if (!storeFailed) onJobError();
@@ -139,10 +151,16 @@ export function createGateway({
         try {
           assertOtterPromptLength(next.prompt);
           if (next.conversation_key && !workerSupportsThreads) throw failure('browser_upgrade_required');
+          if (next.attachments?.length && !workerSupportsFiles) throw failure('browser_upgrade_required');
+          const seedThread = !next.otter_thread_url ? jobs.latestWorkThread() : undefined;
           result = await run(next.prompt, new AbortController().signal, {
             jobId: next.job_id,
             deadlineMs: Math.min(jobTimeoutMs, workerMaxTimeoutMs),
             thread: next.otter_thread_url,
+            ...(seedThread ? { seedThread } : {}),
+            attachments: next.attachments,
+            uploadsRoot: jobs.uploadsDir(),
+            stageId: next.upload_stage_id,
             onThread: url => jobs.linkThread(next.job_id, url),
             onProgress: phase => jobs.reportProgress(next.job_id, phase),
             onSubmitted: queryUuid => jobs.markSubmitted(next.job_id, queryUuid),
@@ -163,24 +181,29 @@ export function createGateway({
     }
   }
 
+  function browserBusyError() {
+    const oldest = activeRuns.values().next().value;
+    const busyFor = oldest ? Math.max(0, Math.round((Date.now() - oldest.startedMs) / 1000)) : 0;
+    const queued = jobs && !storeFailed ? jobs.queuedCount() : 0;
+    const [, baseMessage] = errors.browser_busy;
+    return new GatewayError(409, 'browser_busy',
+      `${baseMessage} (active_job_id=${oldest?.jobId ?? oldest?.id ?? 'unknown'}, active_jobs=${activeRuns.size}/${workerMaxConcurrency}, phase=${oldest?.phase ?? 'starting'}, busy_for=${busyFor}s, queued_jobs=${queued})`);
+  }
+
   function send(socket, payload) {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
   }
 
   function run(prompt, signal, {
-    jobId, deadlineMs = timeoutMs, thread, queryMessageUuid, promptSha256, onThread, onProgress, onSubmitted,
+    jobId, deadlineMs = timeoutMs, thread, seedThread, queryMessageUuid, promptSha256,
+    attachments, uploadsRoot, stageId,
+    onThread, onProgress, onSubmitted,
   } = {}) {
     if (signal.aborted) throw failure('client_cancelled');
     if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
     if (prompt !== undefined && !workerSupportsWork) throw failure('browser_upgrade_required');
-    if (activeRuns.size >= workerMaxConcurrency) {
-      const oldest = activeRuns.values().next().value;
-      const busyFor = oldest ? Math.max(0, Math.round((Date.now() - oldest.startedMs) / 1000)) : 0;
-      const queued = jobs && !storeFailed ? jobs.queuedCount() : 0;
-      const [, baseMessage] = errors.browser_busy;
-      throw new GatewayError(409, 'browser_busy',
-        `${baseMessage} (active_job_id=${oldest?.jobId ?? oldest?.id ?? 'unknown'}, active_jobs=${activeRuns.size}/${workerMaxConcurrency}, phase=${oldest?.phase ?? 'starting'}, busy_for=${busyFor}s, queued_jobs=${queued})`);
-    }
+    if (attachments?.length && !workerSupportsFiles) throw failure('browser_upgrade_required');
+    if (activeRuns.size >= workerMaxConcurrency) throw browserBusyError();
 
     return new Promise((resolve, reject) => {
       const id = randomUUID();
@@ -240,6 +263,7 @@ export function createGateway({
       }
       entry = {
         id, jobId, owner, finish, thread, startedMs: Date.now(), phase: 'starting', ackTimer,
+        attachments, uploadsRoot, stageId,
         linkThread, reportProgress, markSubmitted,
       };
       activeRuns.set(id, entry);
@@ -251,7 +275,15 @@ export function createGateway({
               ...(queryMessageUuid ? { query_message_uuid: queryMessageUuid } : {}),
               ...(promptSha256 ? { prompt_sha256: promptSha256 } : {}),
             }
-          : { type: 'run', mode: 'work', prompt }),
+          : {
+              type: 'run',
+              mode: 'work',
+              prompt,
+              ...(seedThread && !thread ? { seed_thread_url: seedThread } : {}),
+              ...(attachments?.length ? {
+                files: attachments.map(({ id: fileId, name, mime, size }) => ({ id: fileId, name, mime, size })),
+              } : {}),
+            }),
         id,
         timeout_ms: deadlineMs,
         thread_url: thread,
@@ -308,6 +340,7 @@ export function createGateway({
         workerSupportsProgress = false;
         workerSupportsWork = false;
         workerSupportsConcurrentReads = false;
+        workerSupportsFiles = false;
         workerMaxConcurrency = 1;
         workerMaxTimeoutMs = LEGACY_JOB_TIMEOUT_MS;
       }
@@ -339,6 +372,7 @@ export function createGateway({
         workerSupportsProgress = msg.supports_progress === true;
         workerSupportsWork = msg.supports_work === true;
         workerSupportsConcurrentReads = msg.supports_concurrent_reads === true;
+        workerSupportsFiles = msg.supports_files === true;
         workerMaxConcurrency = Number.isInteger(msg.max_concurrency) && msg.max_concurrency >= 1
           ? Math.min(msg.max_concurrency, MAX_CONCURRENT_JOBS)
           : 1;
@@ -357,6 +391,21 @@ export function createGateway({
         if (activeJob.ackTimer) {
           clearTimeout(activeJob.ackTimer);
           activeJob.ackTimer = null;
+        }
+        if (msg.type === 'file_chunk_req') {
+          const reqId = typeof msg.req_id === 'string' && msg.req_id.length <= 80 ? msg.req_id : null;
+          if (reqId) {
+            void (async () => {
+              const att = activeJob.attachments?.find(item => item.id === msg.file_id);
+              const chunk = att && activeJob.uploadsRoot && activeJob.stageId
+                ? await readStagedChunk(activeJob.uploadsRoot, activeJob.stageId, att.stored_name, msg.offset, UPLOAD_CHUNK_BYTES)
+                : null;
+              send(socket, chunk
+                ? { type: 'file_chunk_res', req_id: reqId, data_b64: chunk.data_b64, bytes: chunk.bytesRead, eof: chunk.eof }
+                : { type: 'file_chunk_res', req_id: reqId, error: 'file_unavailable' });
+            })();
+          }
+          return;
         }
         if (msg.type === 'progress') {
           const phase = jobPhaseSchema.safeParse(msg.phase);
@@ -418,6 +467,7 @@ export function createGateway({
           version: VERSION,
           browser_connected: connected,
           browser_work_ready: connected && workerSupportsWork,
+          browser_files_ready: connected && workerSupportsFiles,
           busy: activeRuns.size > 0,
           saturated: connected ? activeRuns.size >= workerMaxConcurrency : false,
           active_jobs: activeRuns.size,
@@ -432,7 +482,35 @@ export function createGateway({
       if (req.method === 'POST' && req.url === '/v1/jobs') {
         const submission = prepareSubmission(await readBody(req));
         if (caller.signal.aborted) return;
-        const submitted = await useStore(store => store.submit(submission));
+        let submitted;
+        if (submission.files?.length > 0) {
+          const uploadsRoot = await useStore(store => {
+            store.maintain();
+            if (!store.hasRequest(submission.request_id) && store.pendingCount() >= store.maxPending()) {
+              throw new GatewayError(429, 'queue_full', 'The job queue is full.');
+            }
+            return store.uploadsDir();
+          });
+          const stageId = randomUUID();
+          const staged = await stageFiles(submission.files, uploadsRoot, stageId, { blockedRoots: blockedUploadRoots });
+          if (caller.signal.aborted) {
+            await cleanupUploadStage(uploadsRoot, stageId);
+            return;
+          }
+          try {
+            submitted = await useStore(store => store.submit({
+              ...submission,
+              attachments: staged.attachments,
+              upload_stage_id: stageId,
+            }));
+            if (!submitted.created) await cleanupUploadStage(uploadsRoot, stageId);
+          } catch (error) {
+            await cleanupUploadStage(uploadsRoot, stageId);
+            throw error;
+          }
+        } else {
+          submitted = await useStore(store => store.submit(submission));
+        }
         json(res, submitted.created ? 202 : 200, submitted.job);
         pump();
         return;
@@ -487,7 +565,27 @@ export function createGateway({
         return json(res, 200, current);
       }
       if (req.method === 'POST' && req.url === '/v1/chat/completions') {
-        const result = await run(buildPrompt(await readBody(req)), caller.signal);
+        const { prompt, files } = prepareCompletion(await readBody(req));
+        let runOptions;
+        let cleanupSync;
+        if (files.length > 0) {
+          if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
+          if (!workerSupportsFiles) throw failure('browser_upgrade_required');
+          if (activeRuns.size >= workerMaxConcurrency) throw browserBusyError();
+          const uploadsRoot = jobs ? jobs.uploadsDir() : join(tmpdir(), 'otter2api-sync-uploads');
+          const stageId = `sync-${randomUUID()}`;
+          const staged = await stageFiles(files, uploadsRoot, stageId, { blockedRoots: blockedUploadRoots });
+          cleanupSync = () => cleanupUploadStage(uploadsRoot, stageId);
+          runOptions = { attachments: staged.attachments, uploadsRoot, stageId };
+        }
+        let result;
+        const seedThread = jobs?.latestWorkThread?.();
+        if (seedThread) runOptions = { ...(runOptions ?? {}), seedThread };
+        try {
+          result = await run(prompt, caller.signal, runOptions);
+        } finally {
+          await cleanupSync?.();
+        }
         return json(res, 200, {
           id: `chatcmpl-${result.id}`,
           object: 'chat.completion',

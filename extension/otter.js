@@ -10,6 +10,11 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     ? [...node.querySelectorAll(controls)].filter(element => nameOf(element) === label && visible(element))
     : [];
   const button = (node, label) => buttons(node, label).at(-1);
+  const byTestId = (node, id) => {
+    if (!node?.querySelectorAll) return null;
+    return [...node.querySelectorAll(`[data-testid="${id}"]`)]
+      .find(el => el.getAttribute?.('data-testid') === id && visible(el)) ?? null;
+  };
   const enabled = element => element && !element.disabled && element.getAttribute('aria-disabled') !== 'true';
   const composer = () => root()?.querySelector('[role="combobox"][contenteditable="true"], textarea[role="combobox"], [contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]');
   const delay = () => new Promise(resolve => setTimeout(resolve, 240));
@@ -213,6 +218,9 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
   const idleThread = () => !thread || (atExpectedChat() && !button(root(), 'Stop streaming') &&
     button(root(), 'Edit message') && button(root(), 'Retry response generation'));
 
+  const cleanNewThreadDom = () => thread || (atNewChat() &&
+    !button(root(), 'Edit message') && !button(root(), 'Retry response generation'));
+
   const prepareBy = Math.min(deadline, Date.now() + 22_000);
   const initial = await until(() => {
     const editor = composer();
@@ -223,33 +231,177 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface' };
   }
 
-  const selected = toggle => toggle?.getAttribute('aria-checked') === 'true' || toggle?.getAttribute('aria-pressed') === 'true';
+  const selected = toggle => {
+    const checked = toggle?.getAttribute('aria-checked');
+    const pressed = toggle?.getAttribute('aria-pressed');
+    const ariaSelected = toggle?.getAttribute('aria-selected');
+    const state = toggle?.getAttribute('data-state');
+    return checked === 'true' || pressed === 'true' || ariaSelected === 'true' || state === 'on' || state === 'active';
+  };
+  const workButton = area => byTestId(area, 'chat-mode-work') ?? button(area, 'Work');
+  const chatButton = area => byTestId(area, 'chat-mode-chat') ?? button(area, 'Chat');
   const inWorkMode = () => {
     const area = root();
-    const work = button(area, 'Work');
+    const work = workButton(area);
     // The gateway reuses only links created in Work. Otter may hide the toggle in those sessions.
-    return work ? selected(work) : Boolean(thread) && !selected(button(area, 'Chat'));
+    return work ? selected(work) : Boolean(thread) && !selected(chatButton(area));
   };
-  let clickedWork = false;
+  const isClassicUi = area => Boolean(
+    !thread && area && !workButton(area) &&
+    (byTestId(area, 'chat-mode-dropdown-button') || byTestId(area, 'chat-mode-advanced') || button(area, 'Express') || button(area, 'Advanced')),
+  );
+  let lastWorkClick = -2_000;
+  let workClicks = 0;
+  let classicSince = 0;
+  let classicDetected = false;
   const editor = await until(() => {
     const current = composer();
-    if (!current || !visible(current) || !atExpectedChat() || !idleThread()) return;
+    const area = root();
+    if (!current || !visible(current) || !atExpectedChat() || !idleThread()) {
+      classicSince = 0;
+      return;
+    }
     if (inWorkMode()) return current;
-    const work = button(root(), 'Work');
-    if (!thread && !clickedWork && enabled(work)) {
-      clickedWork = true;
+    if (document.readyState !== 'loading' && isClassicUi(area)) {
+      if (!classicSince) classicSince = Date.now();
+      if (Date.now() - classicSince >= 4_000) {
+        classicDetected = true;
+        return current;
+      }
+    } else {
+      classicSince = 0;
+    }
+    const work = workButton(area);
+    const nowMs = Date.now();
+    if (!thread && work && enabled(work) && workClicks < 3 && nowMs - lastWorkClick >= 1_500) {
+      lastWorkClick = nowMs;
+      workClicks++;
       work.click();
     }
   }, prepareBy);
-  if (!editor || !inWorkMode()) return { code: 'otter_work_unavailable' };
-  if (!atExpectedChat() || !idleThread() || !insert(editor)) return { code: 'otter_interface' };
+  if (classicDetected) {
+    if (globalThis.__otter2apiFiles) delete globalThis.__otter2apiFiles[runId];
+    return { code: 'otter_classic_shell' };
+  }
+  if (!editor || !inWorkMode() || !cleanNewThreadDom()) {
+    if (globalThis.__otter2apiFiles) delete globalThis.__otter2apiFiles[runId];
+    return { code: thread || cleanNewThreadDom() ? 'otter_work_unavailable' : 'otter_interface' };
+  }
+  if (options?.prepareOnly) return { ready: true };
 
-  const submit = await until(() => {
-    const candidate = button(root(), 'Send message');
-    return enabled(candidate) && candidate;
-  }, Math.min(deadline, Date.now() + 8_000));
-  if (!submit || !atExpectedChat() || !idleThread()) return { code: 'otter_interface' };
+  const expectFiles = Number.isInteger(options?.expectFiles) ? options.expectFiles : 0;
+  const isCancelled = () => Boolean(globalThis.__otter2apiCancelled?.[runId]);
+  let activeEditor = editor;
+  let submit;
+  try {
+    if (isCancelled()) return { code: 'client_cancelled' };
+    if (expectFiles > 0) {
+      const staged = globalThis.__otter2apiFiles?.[runId];
+      if (!Array.isArray(staged) || staged.length !== expectFiles || staged.some(item => !item?.ready || !Array.isArray(item.chunks))) {
+        return { code: 'otter_upload_failed' };
+      }
+      const findFileInput = () => document.querySelector?.('input[data-testid="chat-local-file-input"], input[type="file"][data-testid*="local-file"]');
+      const fileInput = await until(() => findFileInput(), Math.min(deadline, Date.now() + 10_000));
+      if (!fileInput) return { code: 'otter_upload_unavailable' };
+      document.documentElement?.setAttribute?.('data-otter2api-uploads-reset', '1');
+      document.documentElement?.removeAttribute?.('data-otter2api-uploads');
+      const dt = new DataTransfer();
+      for (const item of staged) {
+        dt.items.add(new File(item.chunks, item.name, { type: item.mime }));
+      }
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      activeEditor = composer() ?? activeEditor;
+    }
+
+    if (isCancelled()) return { code: 'client_cancelled' };
+    if (!atExpectedChat() || !idleThread() || !inWorkMode() || !activeEditor || !visible(activeEditor) || !insert(activeEditor)) {
+      return { code: 'otter_interface' };
+    }
+
+    if (expectFiles > 0) {
+      const uploadStart = Date.now();
+      const uploadDeadline = Math.min(deadline, uploadStart + 180_000);
+      let lastActivity = uploadStart;
+      let prevSig = '';
+      let sendEnabledSince = 0;
+      let uploadOutcome = null;
+      while (Date.now() < uploadDeadline) {
+        if (isCancelled()) {
+          uploadOutcome = { code: 'client_cancelled' };
+          break;
+        }
+        if (!atExpectedChat() || !idleThread() || !inWorkMode()) {
+          uploadOutcome = { code: 'otter_interface' };
+          break;
+        }
+        let tracked = null;
+        try {
+          const raw = document.documentElement?.getAttribute?.('data-otter2api-uploads');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) tracked = parsed;
+          }
+        } catch {
+          tracked = null;
+        }
+        if (tracked?.some(u => u?.status === 'error' || u?.status === 'failed' || u?.status === 'deleted')) {
+          uploadOutcome = { code: 'otter_upload_failed' };
+          break;
+        }
+        const candidate = button(root(), 'Send message');
+        const readyCount = tracked ? tracked.filter(u => u?.status === 'ready').length : 0;
+        const activeCount = tracked ? tracked.filter(u => u?.status === 'uploading' || u?.status === 'processing').length : 0;
+        const hasUnknown = Boolean(tracked?.some(u => u?.status === 'unknown'));
+        const canSend = Boolean(enabled(candidate));
+        const sig = `${tracked?.map(u => `${u.id ?? ''}:${u.status}`).join(',') ?? ''}|${canSend}`;
+        const nowMs = Date.now();
+        if (sig !== prevSig) {
+          prevSig = sig;
+          lastActivity = nowMs;
+        }
+        if (canSend && readyCount === expectFiles && activeCount === 0 && !hasUnknown) {
+          submit = candidate;
+          break;
+        }
+        if (tracked && tracked.length >= expectFiles && !hasUnknown && canSend && nowMs - uploadStart >= 3_000) {
+          sendEnabledSince ||= nowMs;
+          if (nowMs - sendEnabledSince >= 2_000) {
+            submit = candidate;
+            break;
+          }
+        } else {
+          sendEnabledSince = 0;
+        }
+        if (!tracked?.length && nowMs - uploadStart >= 12_000) {
+          uploadOutcome = { code: 'otter_upload_failed' };
+          break;
+        }
+        if (nowMs - lastActivity >= 90_000) {
+          uploadOutcome = { code: 'otter_upload_failed' };
+          break;
+        }
+        await delay();
+      }
+      if (uploadOutcome) return uploadOutcome;
+      if (!submit) return { code: 'otter_upload_failed' };
+    } else {
+      submit = await until(() => {
+        if (isCancelled()) return { cancelled: true };
+        const candidate = button(root(), 'Send message');
+        return enabled(candidate) && candidate;
+      }, Math.min(deadline, Date.now() + 8_000));
+      if (submit?.cancelled) return { code: 'client_cancelled' };
+    }
+    if (isCancelled()) return { code: 'client_cancelled' };
+  } finally {
+    if (globalThis.__otter2apiFiles) delete globalThis.__otter2apiFiles[runId];
+    if (globalThis.__otter2apiCancelled) delete globalThis.__otter2apiCancelled[runId];
+  }
+  if (!submit || !atExpectedChat() || !idleThread() || !cleanNewThreadDom()) return { code: 'otter_interface' };
   if (!inWorkMode()) return { code: 'otter_work_unavailable' };
+
   const oldReplies = new Set(buttons(root(), 'Retry response generation'));
   const previousTurns = thread ? buttons(root(), 'Edit message').length : 0;
   let baselineQueryIds = null;
@@ -417,4 +569,93 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
 export function readOtterRun(id) {
   const run = globalThis.otter2apiRun;
   return run?.id === id ? run.read() : { code: 'otter_read_lost' };
+}
+
+export function stageFileChunk(runId, index, name, mime, dataB64, isFirst, isLast) {
+  const store = (globalThis.__otter2apiFiles ??= Object.create(null));
+  const entries = (store[runId] ??= []);
+  if (isFirst || !entries[index]) {
+    entries[index] = { name, mime, chunks: [], ready: false };
+  }
+  if (dataB64) {
+    const bin = atob(dataB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    entries[index].chunks.push(bytes);
+  }
+  if (isLast) entries[index].ready = true;
+  return true;
+}
+
+export function clearStagedFiles(runId) {
+  if (globalThis.__otter2apiFiles) delete globalThis.__otter2apiFiles[runId];
+}
+
+export function cancelOtterRun(runId) {
+  (globalThis.__otter2apiCancelled ??= Object.create(null))[runId] = true;
+}
+
+export function clearOtterRunCancel(runId) {
+  if (globalThis.__otter2apiCancelled) delete globalThis.__otter2apiCancelled[runId];
+}
+
+export async function triggerSidebarAiChat(deadline, options = null) {
+  const now = Date.now();
+  const end = Math.min(deadline ?? now + 10_000, now + 10_000);
+  const cleanWaitUntil = options?.waitCleanShell
+    ? (end - now > 1_000 ? Math.min(end - 500, now + 7_000) : end)
+    : 0;
+  const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const clickable = 'a,button,[role="button"],[role="link"]';
+  const isCleanHydrated = () => {
+    if (document.querySelector?.('[data-testid="chat-local-file-input"]')) return true;
+    return [...(document.querySelectorAll?.('[data-testid="otter-chat"]') ?? [])].some(el => {
+      const target = (el.matches?.(clickable) ? el : el.querySelector?.(clickable)) ?? el;
+      return visible(target) && /^ai\s+chat$/i.test((target.textContent || target.getAttribute?.('aria-label') || '').trim());
+    });
+  };
+  while (Date.now() < end) {
+    if (options?.waitCleanShell && Date.now() < cleanWaitUntil && !isCleanHydrated()) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      continue;
+    }
+    const byTestIdTarget = [...(document.querySelectorAll?.('[data-testid="otter-chat"]') ?? [])]
+      .map(el => (el.matches?.(clickable) ? el : el.querySelector?.(clickable)) ?? el)
+      .find(visible);
+    if (byTestIdTarget) {
+      byTestIdTarget.click();
+      return { clicked: true };
+    }
+    const hrefTarget = [...(document.querySelectorAll?.('a[href="/otter-chat"], a[href^="/otter-chat?"]') ?? [])]
+      .find(visible);
+    if (hrefTarget) {
+      hrefTarget.click();
+      return { clicked: true };
+    }
+    const nav = document.querySelector('nav, aside, [role="navigation"]') ?? document.body;
+    const candidates = [...(nav?.querySelectorAll(clickable) ?? [])];
+    const target = candidates.find(el => visible(el) && /^(?:otter\s+)?ai\s+chat$/i.test((el.textContent || el.getAttribute('aria-label') || '').trim()));
+    if (target) {
+      target.click();
+      return { clicked: true };
+    }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  return { clicked: false };
+}
+
+export async function triggerNewChatButton(deadline) {
+  const end = Math.min(deadline ?? Date.now() + 5_000, Date.now() + 5_000);
+  const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  while (Date.now() < end) {
+    if (location.pathname === '/otter-chat' && !new URL(location.href).searchParams.has('threadUUID')) return { alreadyNew: true };
+    const candidates = [...document.querySelectorAll('button,a,[role="button"]')];
+    const btn = candidates.find(el => visible(el) && /^new(?:\s+chat)?$/i.test((el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '').trim()));
+    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+      btn.click();
+      return { clicked: true };
+    }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  return { clicked: false };
 }

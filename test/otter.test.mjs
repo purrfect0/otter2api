@@ -3,7 +3,7 @@ import { createHash, webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
-import { readOtterRun, runInOtter } from '../extension/otter.js';
+import { cancelOtterRun, clearStagedFiles, readOtterRun, runInOtter, stageFileChunk, triggerSidebarAiChat } from '../extension/otter.js';
 
 test('new submissions switch to Work or stop before sending', async () => {
   for (const workAvailable of [true, false]) {
@@ -380,4 +380,440 @@ test('baselineQueryIds binds an active turn in a shared chat before Edit message
   assert.equal(boundRead.query_message_uuid, newQ);
   assert.equal(boundRead.phase, 'generating');
   assert.equal(boundRead.streaming, true);
+});
+
+test('retries Work toggle after React hydration and detects classic Express/Advanced shell fast', async () => {
+  const visible = { getClientRects: () => [1] };
+  let workSelected = false;
+  let workClickCount = 0;
+  let clock = 0;
+  const sent = [];
+  class Editor {
+    get value() { return this.text ?? ''; }
+    set value(v) { this.text = v; }
+    getClientRects() { return [1]; }
+    focus() {}
+    dispatchEvent() {}
+  }
+  const editor = new Editor();
+  const control = (label, checked, click) => ({
+    ...visible,
+    getAttribute: n => n === 'aria-label' ? label : n === 'aria-checked' ? String(Boolean(checked?.())) : null,
+    click,
+  });
+  const workBtn = control('Work', () => workSelected, () => {
+    workClickCount++;
+    if (workClickCount >= 2) workSelected = true;
+  });
+  const sendBtn = control('Send message', () => false, () => sent.push(editor.value));
+  const mainWork = { querySelector: s => s?.includes('chat-reconnecting') ? null : editor, querySelectorAll: () => [workBtn, sendBtn] };
+  const ctx1 = createContext({
+    location: new URL('https://otter.ai/otter-chat'), URL, Event, HTMLTextAreaElement: Editor,
+    document: { readyState: 'complete', querySelector: () => mainWork },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => clock },
+    setTimeout: cb => { clock += 500; cb(); },
+  });
+  const ok = await runInContext(`(${runInOtter.toString()})('Check Work retry', 30000, null, 'retry-work')`, ctx1);
+  assert.equal(ok.submitted, true);
+  assert.equal(workClickCount, 2);
+
+  // Classic shell with Express + Advanced and no Work button fails fast (~4s) with otter_classic_shell
+  let classicClock = 0;
+  const express = control('Express', () => false, () => {});
+  const adv = control('Advanced', () => true, () => {});
+  const mainClassic = { querySelector: s => s?.includes('chat-reconnecting') ? null : editor, querySelectorAll: () => [express, adv, sendBtn] };
+  const ctx2 = createContext({
+    location: new URL('https://otter.ai/otter-chat'), URL, Event, HTMLTextAreaElement: Editor,
+    document: { readyState: 'complete', querySelector: () => mainClassic },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => classicClock },
+    setTimeout: cb => { classicClock += 500; cb(); },
+  });
+  const classicRes = await runInContext(`(${runInOtter.toString()})('New chat', 30000, null, 'classic-run')`, ctx2);
+  assert.equal(classicRes.code, 'otter_classic_shell');
+  assert.ok(classicClock < 6_000);
+});
+
+test('attaches staged local files via DataTransfer, tracks main-effort /files status, and fails cleanly on upload error', async () => {
+  const effortScript = readFileSync(new URL('../extension/main-effort.js', import.meta.url), 'utf8');
+  const visible = { getClientRects: () => [1] };
+  const attrs = new Map();
+  const documentElement = {
+    hasAttribute: n => attrs.has(n),
+    getAttribute: n => attrs.get(n) ?? null,
+    setAttribute: (n, v) => attrs.set(n, v),
+    removeAttribute: n => attrs.delete(n),
+  };
+  let uploadStatus = 'processing';
+  let clock = 0;
+  class Editor {
+    get value() { return this.text ?? ''; }
+    set value(v) { this.text = v; }
+    getClientRects() { return [1]; }
+    focus() {}
+    dispatchEvent() {}
+  }
+  const editor = new Editor();
+  let attachedNames = [];
+  let submitted = 0;
+  let sendBtn;
+  const fileInput = {
+    files: null,
+    dispatchEvent: ev => {
+      if (ev.type === 'change') {
+        attachedNames = [...fileInput.files].map(f => f.name);
+        void mainWindow.fetch('https://otter.ai/forward/api/v1/files', { method: 'POST', body: '{}' });
+      }
+    },
+  };
+  const control = (label, checked, click) => ({
+    ...visible,
+    disabled: false,
+    getAttribute: n => n === 'aria-label' ? label : n === 'aria-checked' ? String(Boolean(checked?.())) : null,
+    click,
+  });
+  const workBtn = control('Work', () => true, () => {});
+  sendBtn = control('Send message', () => false, () => submitted++);
+  Object.defineProperty(sendBtn, 'disabled', { get: () => uploadStatus !== 'ready' });
+  const main = {
+    querySelector: s => s?.includes('chat-reconnecting') ? null : editor,
+    querySelectorAll: () => [workBtn, sendBtn],
+  };
+  class MockFile {
+    constructor(chunks, name, opts) { this.chunks = chunks; this.name = name; this.type = opts?.type; }
+  }
+  class MockDataTransfer {
+    constructor() { this.items = { list: [], add: f => this.items.list.push(f) }; }
+    get files() { return this.items.list; }
+  }
+  const mainWindow = {
+    location: new URL('https://otter.ai/otter-chat'),
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/files') && init?.method === 'POST') {
+        return { ok: true, status: 200, clone: () => ({ json: async () => ({ file_id: 'f-remote-1', status: 'processing' }) }) };
+      }
+      if (String(url).includes('/files/f-remote-1')) {
+        return { ok: true, status: 200, clone: () => ({ json: async () => ({ file_id: 'f-remote-1', status: uploadStatus }) }) };
+      }
+      return { ok: true, status: 200, clone: () => ({ json: async () => ({}) }) };
+    },
+  };
+  const sharedDoc = {
+    readyState: 'complete',
+    documentElement,
+    querySelector: s => (s?.includes('chat-local-file-input') ? fileInput : main),
+  };
+  runInContext(effortScript, createContext({ window: mainWindow, URL, document: sharedDoc }));
+
+  let ticks = 0;
+  let nextUploadStatus = 'ready';
+  const ctx = createContext({
+    location: new URL('https://otter.ai/otter-chat'),
+    URL, Event, HTMLTextAreaElement: Editor, File: MockFile, DataTransfer: MockDataTransfer,
+    document: sharedDoc,
+    atob: b64 => Buffer.from(b64, 'base64').toString('binary'),
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => clock },
+    setTimeout: cb => {
+      clock += 240;
+      if (++ticks === 3) {
+        uploadStatus = nextUploadStatus;
+        void mainWindow.fetch('https://otter.ai/forward/api/v1/files/f-remote-1', { method: 'GET' });
+      }
+      cb();
+    },
+  });
+  runInContext(`(${stageFileChunk.toString()})('upload-run', 0, 'ui.png', 'image/png', '${Buffer.from('PNG').toString('base64')}', true, true)`, ctx);
+  const res = await runInContext(`(${runInOtter.toString()})('Review screenshot', 30000, null, 'upload-run', { expectFiles: 1 })`, ctx);
+  assert.equal(res.submitted, true);
+  assert.equal(submitted, 1);
+  assert.deepEqual(attachedNames, ['ui.png']);
+  assert.equal(ctx.globalThis?.__otter2apiFiles?.['upload-run'], undefined);
+
+  // Now simulate upload error -> fails with otter_upload_failed without clicking Send
+  editor.value = '';
+  uploadStatus = 'processing';
+  nextUploadStatus = 'error';
+  ticks = 0;
+  submitted = 0;
+  runInContext(`(${stageFileChunk.toString()})('upload-fail', 0, 'bad.pdf', 'application/pdf', '${Buffer.from('%PDF').toString('base64')}', true, true)`, ctx);
+  const failed = await runInContext(`(${runInOtter.toString()})('Review pdf', 30000, null, 'upload-fail', { expectFiles: 1 })`, ctx);
+  assert.equal(failed.code, 'otter_upload_failed');
+  assert.equal(submitted, 0);
+  runInContext(`(${clearStagedFiles.toString()})('upload-fail')`, ctx);
+});
+
+test('main-effort.js tracks WebSocket file_import statuses, source_file_id aliases, and never downgrades terminal status', async () => {
+  const effortScript = readFileSync(new URL('../extension/main-effort.js', import.meta.url), 'utf8');
+  const attrs = new Map();
+  const documentElement = {
+    hasAttribute: n => attrs.has(n),
+    getAttribute: n => attrs.get(n) ?? null,
+    setAttribute: (n, v) => attrs.set(n, v),
+    removeAttribute: n => attrs.delete(n),
+  };
+  let resolvePost;
+  const sockets = [];
+  class MockWebSocket {
+    static OPEN = 1;
+    constructor(url) {
+      assert.equal(arguments.length, 1, 'must not pass undefined second protocols arg to native WebSocket');
+      this.url = url;
+      this.listeners = [];
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (type === 'message') this.listeners.push(fn);
+    }
+    emit(data) {
+      for (const fn of this.listeners) fn({ data: JSON.stringify(data) });
+    }
+  }
+  const mainWindow = {
+    location: new URL('https://otter.ai/otter-chat'),
+    WebSocket: MockWebSocket,
+    fetch: () => new Promise(resolve => { resolvePost = resolve; }),
+  };
+  runInContext(effortScript, createContext({ window: mainWindow, URL, document: { documentElement } }));
+  const ws = new mainWindow.WebSocket('wss://otter.ai/ws/chat');
+  assert.equal(mainWindow.WebSocket.OPEN, 1);
+
+  // Start POST /files first (remains in flight while early WS event arrives with source_file_id)
+  const postPromise = mainWindow.fetch('https://otter.ai/forward/api/v1/files', { method: 'POST', body: '{}' });
+  ws.emit({ type: 'file_import', message: { source_file_id: 'src-1', status: 'success' } });
+  assert.deepEqual(JSON.parse(attrs.get('data-otter2api-uploads')), [{ id: 'src-1', status: 'ready' }]);
+
+  // Late POST /files resolves with non-terminal 'uploading' + file_id/source_file_id mapping: must merge & keep 'ready'
+  resolvePost({ ok: true, status: 200, clone: () => ({ json: async () => ({ file_id: 'file-1', source_file_id: 'src-1', status: 'uploading' }) }) });
+  await postPromise;
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(JSON.parse(attrs.get('data-otter2api-uploads')), [{ id: 'file-1', status: 'ready' }]);
+
+  // Virus detected over WS via aliased source_file_id maps to 'error'
+  ws.emit({ type: 'file_import', message: { source_file_id: 'src-1', status: 'virus_detected' } });
+  assert.deepEqual(JSON.parse(attrs.get('data-otter2api-uploads')), [{ id: 'file-1', status: 'error' }]);
+
+  // Reset clears both uploads and aliases
+  documentElement.setAttribute('data-otter2api-uploads-reset', '1');
+  ws.emit({ type: 'file_import', message: { file_id: 'file-2', status: 'success' } });
+  assert.deepEqual(JSON.parse(attrs.get('data-otter2api-uploads')), [{ id: 'file-2', status: 'ready' }]);
+});
+
+test('detects closed chat-mode-dropdown-button under interactive readyState and falls back on stable enabled Send message', async () => {
+  const effortScript = readFileSync(new URL('../extension/main-effort.js', import.meta.url), 'utf8');
+  const visible = { getClientRects: () => [1] };
+  class Editor {
+    get value() { return this.text ?? ''; }
+    set value(v) { this.text = v; }
+    getClientRects() { return [1]; }
+    focus() {}
+    dispatchEvent() {}
+  }
+  const editor = new Editor();
+  const dropdown = {
+    ...visible,
+    getAttribute: n => (n === 'data-testid' ? 'chat-mode-dropdown-button' : n === 'aria-label' ? 'Chat mode' : null),
+  };
+  const sendStub = { ...visible, getAttribute: n => (n === 'aria-label' ? 'Send message' : null), click: () => {} };
+  const mainClassic = {
+    querySelector: s => (s?.includes('chat-reconnecting') ? null : editor),
+    querySelectorAll: s => (s?.includes('chat-mode-dropdown-button') ? [dropdown] : [dropdown, sendStub]),
+  };
+  let classicClock = 0;
+  const ctxClassic = createContext({
+    location: new URL('https://otter.ai/otter-chat'), URL, Event, HTMLTextAreaElement: Editor,
+    document: { readyState: 'interactive', querySelector: () => mainClassic },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => classicClock },
+    setTimeout: cb => { classicClock += 500; cb(); },
+  });
+  const classicRes = await runInContext(`(${runInOtter.toString()})('Check dropdown', 30000, null, 'dropdown-classic')`, ctxClassic);
+  assert.equal(classicRes.code, 'otter_classic_shell');
+  assert.ok(classicClock < 6_000);
+
+  // Secondary upload fallback: POST /files succeeds ('processing'), WS silent, Send button stays stably enabled >= 2s after 3s
+  const attrs = new Map();
+  const documentElement = {
+    hasAttribute: n => attrs.has(n),
+    getAttribute: n => attrs.get(n) ?? null,
+    setAttribute: (n, v) => attrs.set(n, v),
+    removeAttribute: n => attrs.delete(n),
+  };
+  const fileInput = {
+    files: null,
+    dispatchEvent: ev => {
+      if (ev.type === 'change') {
+        void mainWindow.fetch('https://otter.ai/forward/api/v1/files', { method: 'POST', body: '{}' });
+      }
+    },
+  };
+  const mainWindow = {
+    location: new URL('https://otter.ai/otter-chat'),
+    fetch: async () => ({ ok: true, status: 200, clone: () => ({ json: async () => ({ file_id: 'f-slow', status: 'processing' }) }) }),
+  };
+  let submitted = 0;
+  let sendEnabled = false;
+  let fallbackClock = 0;
+  const workBtn = { ...visible, getAttribute: n => (n === 'aria-label' ? 'Work' : n === 'aria-checked' ? 'true' : null) };
+  const sendBtn = { ...visible, getAttribute: n => (n === 'aria-label' ? 'Send message' : null), click: () => submitted++ };
+  Object.defineProperty(sendBtn, 'disabled', { get: () => !sendEnabled });
+  const mainWork = { querySelector: s => (s?.includes('chat-reconnecting') ? null : editor), querySelectorAll: () => [workBtn, sendBtn] };
+  const sharedDoc = {
+    readyState: 'complete',
+    documentElement,
+    querySelector: s => (s?.includes('chat-local-file-input') ? fileInput : mainWork),
+  };
+  runInContext(effortScript, createContext({ window: mainWindow, URL, document: sharedDoc }));
+
+  class MockFile { constructor(c, n, o) { this.chunks = c; this.name = n; this.type = o?.type; } }
+  class MockDataTransfer { constructor() { this.items = { list: [], add: f => this.items.list.push(f) }; } get files() { return this.items.list; } }
+  editor.value = '';
+  const ctxFallback = createContext({
+    location: new URL('https://otter.ai/otter-chat'),
+    URL, Event, HTMLTextAreaElement: Editor, File: MockFile, DataTransfer: MockDataTransfer,
+    document: sharedDoc,
+    atob: b64 => Buffer.from(b64, 'base64').toString('binary'),
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => fallbackClock },
+    setTimeout: cb => {
+      fallbackClock += 500;
+      if (fallbackClock >= 1_500) sendEnabled = true;
+      cb();
+    },
+  });
+  runInContext(`(${stageFileChunk.toString()})('upload-fallback', 0, 'ui.png', 'image/png', '${Buffer.from('PNG').toString('base64')}', true, true)`, ctxFallback);
+  const res = await runInContext(`(${runInOtter.toString()})('Fallback upload', 30000, null, 'upload-fallback', { expectFiles: 1 })`, ctxFallback);
+  assert.equal(res.submitted, true);
+  assert.equal(submitted, 1);
+  assert.ok(fallbackClock >= 5_000 && fallbackClock < 10_000);
+});
+
+test('triggerSidebarAiChat waits for Clean UI hydration when waitCleanShell=true before clicking', async () => {
+  let clock = 0;
+  let hydrated = false;
+  let clicks = 0;
+  let clickTime = -1;
+  const visible = { getClientRects: () => [1] };
+  const sidebarLink = {
+    ...visible,
+    tagName: 'A',
+    get textContent() { return hydrated ? 'AI Chat' : 'Otter AI Chat'; },
+    matches: () => true,
+    getAttribute: n => (n === 'href' ? '/otter-chat' : null),
+    click: () => {
+      clicks++;
+      clickTime = clock;
+    },
+  };
+  const doc = {
+    body: { querySelectorAll: () => [sidebarLink] },
+    querySelector: s => {
+      if (s?.includes('chat-local-file-input')) return hydrated ? { tagName: 'INPUT' } : null;
+      return null;
+    },
+    querySelectorAll: s => (s?.includes('otter-chat') ? [sidebarLink] : []),
+  };
+  const ctx = createContext({
+    document: doc,
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => clock },
+    setTimeout: cb => {
+      clock += 200;
+      if (clock >= 1_000) hydrated = true;
+      cb();
+    },
+  });
+  const res = await runInContext(`(${triggerSidebarAiChat.toString()})(20000, { waitCleanShell: true })`, ctx);
+  assert.equal(res.clicked, true);
+  assert.equal(clicks, 1);
+  assert.ok(clickTime >= 1_000, 'must wait for Clean UI hydration (AI Chat / chat-local-file-input) before clicking');
+});
+
+test('main-effort.js intercepts URL fetch inputs, maps unknown statuses, and cancelOtterRun stops upload submit', async () => {
+  const effortScript = readFileSync(new URL('../extension/main-effort.js', import.meta.url), 'utf8');
+  const attrs = new Map();
+  const sent = [];
+  const documentElement = {
+    hasAttribute: n => attrs.has(n),
+    getAttribute: n => attrs.get(n) ?? null,
+    setAttribute: (n, v) => attrs.set(n, v),
+    removeAttribute: n => attrs.delete(n),
+  };
+  let wsInstance;
+  class MockWebSocket {
+    static OPEN = 1;
+    constructor() { this.listeners = []; wsInstance = this; }
+    addEventListener(type, fn) { if (type === 'message') this.listeners.push(fn); }
+    emit(data) { for (const fn of this.listeners) fn({ data: JSON.stringify(data) }); }
+  }
+  const mainWindow = {
+    location: new URL('https://otter.ai/otter-chat'),
+    WebSocket: MockWebSocket,
+    fetch: async (_, init) => {
+      if (init?.body) sent.push(JSON.parse(init.body));
+      return { ok: true, status: 200, clone: () => ({ json: async () => ({ file_id: 'f-url-1', status: 'processing', message: { uuid: '11111111-1111-4111-8111-111111111111' } }) }) };
+    },
+  };
+  runInContext(effortScript, createContext({ window: mainWindow, URL, document: { documentElement } }));
+  new mainWindow.WebSocket('wss://otter.ai/ws');
+
+  // Test URL object argument to fetch()
+  await mainWindow.fetch(new URL('https://otter.ai/forward/api/v1/chat/session/s1/message'), {
+    method: 'POST',
+    body: JSON.stringify({ text: 'URL fetch', reasoning_effort: 'low' }),
+  });
+  assert.deepEqual(sent[0], { text: 'URL fetch', reasoning_effort: 'max' });
+
+  // Test unknown upload status mapping -> 'unknown'
+  wsInstance.emit({ type: 'file_import', message: { file_id: 'f-unk', status: 'rejected' } });
+  assert.deepEqual(JSON.parse(attrs.get('data-otter2api-uploads')), [{ id: 'f-unk', status: 'unknown' }]);
+
+  // Now verify cancelOtterRun stops submit.click() mid-upload and unknown status blocks stable-Send fallback
+  attrs.clear();
+  const visible = { getClientRects: () => [1] };
+  class Editor {
+    get value() { return this.text ?? ''; }
+    set value(v) { this.text = v; }
+    getClientRects() { return [1]; }
+    focus() {}
+    dispatchEvent() {}
+  }
+  const editor = new Editor();
+  let submitted = 0;
+  const workBtn = { ...visible, getAttribute: n => (n === 'aria-label' ? 'Work' : n === 'aria-checked' ? 'true' : null) };
+  const sendBtn = { ...visible, disabled: false, getAttribute: n => (n === 'aria-label' ? 'Send message' : null), click: () => submitted++ };
+  const fileInput = {
+    files: null,
+    dispatchEvent: ev => {
+      if (ev.type === 'change') {
+        attrs.set('data-otter2api-uploads', JSON.stringify([{ id: 'f-unk', status: 'unknown' }]));
+      }
+    },
+  };
+  const mainWork = { querySelector: s => (s?.includes('chat-reconnecting') ? null : editor), querySelectorAll: () => [workBtn, sendBtn] };
+  const sharedDoc = { readyState: 'complete', documentElement, querySelector: s => (s?.includes('chat-local-file-input') ? fileInput : mainWork) };
+  class MockFile { constructor(c, n, o) { this.chunks = c; this.name = n; this.type = o?.type; } }
+  class MockDataTransfer { constructor() { this.items = { list: [], add: f => this.items.list.push(f) }; } get files() { return this.items.list; } }
+  let clock = 0;
+  const ctxCancel = createContext({
+    location: new URL('https://otter.ai/otter-chat'),
+    URL, Event, HTMLTextAreaElement: Editor, File: MockFile, DataTransfer: MockDataTransfer,
+    document: sharedDoc,
+    atob: b64 => Buffer.from(b64, 'base64').toString('binary'),
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => clock },
+    setTimeout: cb => {
+      clock += 2_000;
+      if (clock === 6_000) {
+        // After 6s (past the 5s window), unknown still blocked fallback; now trigger cancel
+        runInContext(`(${cancelOtterRun.toString()})('cancel-upload')`, ctxCancel);
+      }
+      cb();
+    },
+  });
+  runInContext(`(${stageFileChunk.toString()})('cancel-upload', 0, 'ui.png', 'image/png', '${Buffer.from('PNG').toString('base64')}', true, true)`, ctxCancel);
+  const canceled = await runInContext(`(${runInOtter.toString()})('Cancel test', 60000, null, 'cancel-upload', { expectFiles: 1 })`, ctxCancel);
+  assert.equal(canceled.code, 'client_cancelled');
+  assert.equal(submitted, 0);
 });

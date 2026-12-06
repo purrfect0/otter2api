@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
-  conversationKeySchema, GatewayError, jobIdSchema, jobPhaseSchema, MAX_ANSWER, MAX_PROMPT, threadUrl, validUuid,
+  conversationKeySchema, GatewayError, jobIdSchema, jobPhaseSchema, MAX_ANSWER, MAX_PROMPT,
+  MAX_UPLOAD_FILES, threadUrl, validUuid,
 } from './contract.mjs';
+import { cleanupOrphanUploads, cleanupUploadStage } from './uploads.mjs';
 
 const MAX_PENDING = 64;
 const MAX_STORED = 1024;
@@ -17,6 +19,9 @@ const NOT_SUBMITTED_CODES = new Set([
   'otter_login',
   'otter_interface',
   'otter_work_unavailable',
+  'otter_classic_shell',
+  'otter_upload_unavailable',
+  'otter_upload_failed',
   'otter_thread_empty',
   'otter_thread_unavailable',
   'otter_thread_busy',
@@ -26,6 +31,14 @@ const NOT_SUBMITTED_CODES = new Set([
 ]);
 const millis = z.number().int().nonnegative().max(8.64e15);
 const hash = value => createHash('sha256').update(value).digest('hex');
+const attachmentRecord = z.strictObject({
+  id: z.string().regex(/^f\d{1,2}$/),
+  name: z.string().min(1).max(200),
+  mime: z.string().min(1).max(120),
+  size: z.number().int().positive(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  stored_name: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
+});
 const storedThread = z.string().refine(url => threadUrl(url) === url);
 const uuidString = z.string().refine(value => validUuid(value));
 const legacyEffort = z.enum(['low', 'max']);
@@ -43,6 +56,8 @@ const storedBase = {
   conversation_key: conversationKeySchema.optional(),
   otter_thread_url: storedThread.optional(),
   source_urls: z.array(z.string().max(800)).max(8),
+  attachments: z.array(attachmentRecord).max(MAX_UPLOAD_FILES).optional(),
+  upload_stage_id: z.string().regex(/^[a-zA-Z0-9._-]{1,120}$/).optional(),
   request_id: z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/).optional(),
   reasoning_effort: legacyEffort.optional(),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
@@ -61,12 +76,20 @@ const storedRecord = z.discriminatedUnion('status', [
 const terminal = job => job.status === 'ready_for_review' || job.status === 'failed';
 const laneOf = job => job.conversation_key ?? '__anonymous__';
 
+function submissionFingerprint(prompt, attachments = []) {
+  if (!attachments?.length) return hash(prompt);
+  return hash(JSON.stringify([prompt, attachments.map(item => [item.name, item.size, item.sha256])]));
+}
+
 function basePublicStatus(job) {
   const url = job.otter_thread_url ?? job.result?.otter_thread_url;
   return {
     job_id: job.job_id,
     status: job.status,
     source_urls: job.source_urls,
+    ...(job.attachments?.length ? {
+      attachments: job.attachments.map(({ name, mime, size }) => ({ name, mime, size })),
+    } : {}),
     created_at: new Date(job.created_ms).toISOString(),
     updated_at: new Date(job.updated_ms).toISOString(),
     ...(job.conversation_key ? { conversation_key: job.conversation_key } : {}),
@@ -86,9 +109,11 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
   const requests = new Map();
   const lastDispatched = new Map();
   const completions = new EventEmitter().setMaxListeners(0);
+  const uploadsDir = join(directory, 'uploads');
   let waiters = 0;
   let sequence = 0;
   let dispatchSequence = 0;
+  let cachedWorkThread;
 
   const file = id => join(directory, `${id}.json`);
   const conversations = join(directory, 'conversations', 'work');
@@ -121,8 +146,9 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
   }
 
   function finish(job, outcome) {
-    const { prompt, ...metadata } = get(job.job_id);
+    const { prompt, upload_stage_id, ...metadata } = get(job.job_id);
     persist({ ...metadata, ...outcome, updated_ms: now() });
+    if (upload_stage_id) void cleanupUploadStage(uploadsDir, upload_stage_id);
   }
 
   function removeRecordFile(victim) {
@@ -134,6 +160,7 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
     }
     records.delete(victim.job_id);
     if (victim.request_id) requests.delete(victim.request_id);
+    if (victim.upload_stage_id) void cleanupUploadStage(uploadsDir, victim.upload_stage_id);
     return true;
   }
 
@@ -244,6 +271,10 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
     if (job.status === 'running') fail(job, { code: 'outcome_unknown', message: 'The gateway restarted before saving a result. Check Otter history before submitting again.' });
   }
   maintain();
+  const activeStageIds = new Set(
+    [...records.values()].filter(job => !terminal(job) && job.upload_stage_id).map(job => job.upload_stage_id),
+  );
+  void cleanupOrphanUploads(uploadsDir, activeStageIds);
 
   function get(id) {
     const job = records.get(id);
@@ -253,12 +284,17 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
 
   return {
     maintain,
+    uploadsDir: () => uploadsDir,
+    hasRequest: requestId => Boolean(requestId && requests.has(requestId)),
+    pendingCount: () => [...records.values()].filter(job => !terminal(job)).length,
+    maxPending: () => maxPending,
     queuedCount: () => [...records.values()].filter(job => job.status === 'queued').length,
     runningCount: () => [...records.values()].filter(job => job.status === 'running').length,
     storedCount: () => records.size,
     submit(data) {
       maintain();
-      const fingerprint = hash(data.prompt);
+      const { files: _ignoredFiles, ...storable } = data;
+      const fingerprint = submissionFingerprint(data.prompt, data.attachments);
       const existing = data.request_id && requests.get(data.request_id);
       if (existing) {
         const job = get(existing);
@@ -272,7 +308,7 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
       evictTerminal(maxStored - 1);
       if (records.size >= maxStored) throw new GatewayError(429, 'queue_full', 'The job store is full.');
       const created = now();
-      const job = { ...data, version: 1, fingerprint, job_id: randomUUID(), status: 'queued', order: ++sequence, created_ms: created, updated_ms: created };
+      const job = { ...storable, version: 1, fingerprint, job_id: randomUUID(), status: 'queued', order: ++sequence, created_ms: created, updated_ms: created };
       persist(job);
       if (job.request_id) requests.set(job.request_id, job.job_id);
       return { job: publicStatus(job), created: true };
@@ -301,6 +337,7 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
           mkdirSync(conversations, { recursive: true, mode: 0o700 });
           writeRecord(conversationFile(job.conversation_key), url);
         }
+        if (storedThread.safeParse(url).success) cachedWorkThread = url;
         persist({ ...job, otter_thread_url: url, updated_ms: now() });
       }
     },
@@ -326,6 +363,8 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
     },
     complete(job, result) {
       const current = get(job.job_id);
+      const solved = result?.otter_thread_url ?? current.otter_thread_url;
+      if (solved && storedThread.safeParse(solved).success) cachedWorkThread = solved;
       finish(current, {
         ...(current.submitted === undefined ? { submitted: true } : {}),
         status: 'ready_for_review',
@@ -333,6 +372,53 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
       });
     },
     fail,
+    latestWorkThread() {
+      if (cachedWorkThread !== undefined) return cachedWorkThread ?? undefined;
+      let bestUrl;
+      let bestUpdated = -1;
+      let bestOrder = -1;
+      for (const job of records.values()) {
+        if (job.status !== 'ready_for_review') continue;
+        const candidate = job.otter_thread_url ?? job.result?.otter_thread_url;
+        if (!candidate || !storedThread.safeParse(candidate).success) continue;
+        if (job.updated_ms > bestUpdated || (job.updated_ms === bestUpdated && job.order > bestOrder)) {
+          bestUrl = candidate;
+          bestUpdated = job.updated_ms;
+          bestOrder = job.order;
+        }
+      }
+      if (bestUrl) {
+        cachedWorkThread = bestUrl;
+        return bestUrl;
+      }
+      let entries;
+      try {
+        entries = readdirSync(conversations)
+          .filter(name => name.endsWith('.json'))
+          .map(name => {
+            const full = join(conversations, name);
+            try { return { full, mtimeMs: statSync(full).mtimeMs }; } catch { return null; }
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      } catch {
+        cachedWorkThread = null;
+        return undefined;
+      }
+      for (const entry of entries) {
+        try {
+          const parsed = storedThread.safeParse(JSON.parse(readFileSync(entry.full, 'utf8')));
+          if (parsed.success) {
+            cachedWorkThread = parsed.data;
+            return parsed.data;
+          }
+        } catch {
+          // ignore unreadable or corrupt saved thread links
+        }
+      }
+      cachedWorkThread = null;
+      return undefined;
+    },
     lookupForThreadRead(id) {
       maintain();
       const job = get(id);
