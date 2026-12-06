@@ -89,7 +89,7 @@ codex mcp add otter2api -- "$node" "$server"
 
 ## Промпты и навык агента
 
-- [docs/OTTER-PERSONA.txt](docs/OTTER-PERSONA.txt) — системная инструкция для Otter (**Your persona → Edit** на сайте Otter).
+- [docs/OTTER-PERSONA.txt](docs/OTTER-PERSONA.txt) — системная инструкция для Otter (**Your persona → Edit** на сайте Otter; задаёт поддержку `PRIMER`, строгий `VERDICT:`, UI-ревью по скриншотам и сигнал ротации `rotate chat`).
 - [docs/AGENT-PROMPT.txt](docs/AGENT-PROMPT.txt) — готовый промпт для запуска задачи у агента с подключённым MCP `otter2api`.
 - [.agents/skills/otter2api/SKILL.md](.agents/skills/otter2api/SKILL.md) — навык `otter2api` для Antigravity и Codex (`Install.cmd` ставит его автоматически в `~/.gemini/config/skills/otter2api`, `~/.agents/skills/otter2api` и `~/.codex/skills/otter2api`; если в отдельном проекте лежит локальная копия `.agents/skills/otter2api/SKILL.md`, обновите её до v0.7.0). В v0.7.0 параметры `google_docs` и `drive_files` удалены — для любых вложений используйте `files` (а в CLI `npm run ask` — относительные или абсолютные пути в `--file`).
 
@@ -99,7 +99,7 @@ codex mcp add otter2api -- "$node" "$server"
 
 | Инструмент | Когда использовать |
 | --- | --- |
-| `otter_submit` | Поставить задачу в очередь и получить `job_id`. До 4 разных чатов выполняются параллельно; внутри одного `conversation_key` (например `codex:my-project`) ходы идут строго по очереди, не блокируя другие проекты. |
+| `otter_submit` | Поставить задачу в очередь и получить `job_id`. До 4 разных чатов выполняются параллельно; внутри одного `conversation_key` (формат `агент:проект-тема`, например `codex:my-project-auth`) ходы идут строго по очереди, не блокируя другие темы. |
 | `otter_status` | Прочитать тот же `job_id` (пока в очереди — видна позиция `queue_position`, при `ready_for_review` доступны `result.answer` и ссылка на чат). |
 | `otter_fetch_thread` | Прочитать ответ в существующем чате (передавать только `job_id` или `thread_uuid`; в ответе возвращается `scope`: `"matched_job_turn"` или `"latest_in_thread"`). Работает параллельно с активной генерацией без ошибки `browser_busy`. Если задание не было отправлено (`otter_not_submitted`), чтение отказывает вместо возврата чужого ответа. |
 | `otter_ask` | Задать короткий синхронный вопрос в отдельном чате. |
