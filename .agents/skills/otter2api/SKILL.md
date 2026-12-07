@@ -92,6 +92,7 @@ Turn 1 task: <конкретная задача>
 ## Типовые ошибки и действия
 
 - **`browser_offline` / шлюз недоступен:** не падай и не стопори основную задачу — сообщи пользователю в одной строке (нужны запущенный шлюз и расширение через `Start.cmd` или фоновый браузер через `Start-Headless.cmd`) и продолжи работу локально.
+- **`otter_network_error`:** браузер не смог открыть `otter.ai` (интернет, VPN или системный прокси Windows недоступен); сообщение не отправлялось — проверь сеть/VPN/прокси и повтори.
 - **`otter_login`:** для обычного браузера войди в Otter в профиле с расширением, для headless-режима запусти `.\Start-Headless.cmd -Login` из папки Otter2API.
 - **`browser_upgrade_required`:** перезагрузи расширение в `chrome://extensions` или перезапусти `Start-Headless.cmd`.
 - **`invalid_request` при `otter_submit`:** проверь lowercase-формат `conversation_key`, валидность аргументов/путей `files` и отсутствие удалённых в v0.7.0 полей `google_docs`/`drive_files` (при наличии устаревшей копии `.agents/skills/otter2api/SKILL.md` в проекте обнови её).

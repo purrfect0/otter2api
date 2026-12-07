@@ -738,3 +738,43 @@ test('stages local files for POST /v1/jobs, streams chunks over WebSocket, clean
   assert.equal(failedOld.error.code, 'browser_upgrade_required');
   oldWorker.close();
 });
+
+test('maps otter_network_error and allowlisted diagnostic reasons into actionable error messages without interpolating arbitrary text', async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-neterr-gw-test-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const gateway = await start(t, { jobsDir });
+  const worker = await connectWorker(gateway, true, true);
+
+  const runCase = async (prompt, errorPacket) => {
+    const waiting = once(worker, 'message');
+    const sub = await (await gateway.submit({ prompt })).json();
+    const runCmd = JSON.parse((await waiting)[0]);
+    worker.send(JSON.stringify({ type: 'error', id: runCmd.id, ...errorPacket }));
+    return gateway.status(sub.job_id, 1_000);
+  };
+
+  const netFailed = await runCase('Check network failure.', { code: 'otter_network_error', reason: 'chrome_error_page' });
+  assert.equal(netFailed.status, 'failed');
+  assert.equal(netFailed.submitted, false);
+  assert.equal(netFailed.error.code, 'otter_network_error');
+  assert.match(netFailed.error.message, /network, VPN, or system proxy/i);
+  assert.match(netFailed.error.message, /error page/i);
+
+  const uiFailed = await runCase('Check composer failure.', { code: 'otter_interface', reason: 'composer_not_found' });
+  assert.equal(uiFailed.status, 'failed');
+  assert.equal(uiFailed.submitted, false);
+  assert.equal(uiFailed.error.code, 'otter_interface');
+  assert.match(uiFailed.error.message, /composer/i);
+
+  const unknownReasonFailed = await runCase('Check injected reason.', { code: 'otter_interface', reason: 'secret-token-https://evil.test' });
+  assert.equal(unknownReasonFailed.status, 'failed');
+  assert.equal(unknownReasonFailed.error.code, 'otter_interface');
+  assert.ok(!unknownReasonFailed.error.message.includes('secret-token'));
+  assert.ok(!unknownReasonFailed.error.message.includes('evil.test'));
+
+  const mismatchedReason = await runCase('Check mismatched code/reason pair.', { code: 'otter_login', reason: 'chrome_error_page' });
+  assert.equal(mismatchedReason.status, 'failed');
+  assert.equal(mismatchedReason.error.code, 'otter_login');
+  assert.ok(!mismatchedReason.error.message.includes('Chrome showed an error page'));
+  assert.ok(netFailed.error.message.length <= 500 && uiFailed.error.message.length <= 500);
+});

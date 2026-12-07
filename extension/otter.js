@@ -122,7 +122,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     return { code: empty ? 'otter_thread_empty' : fallback };
   }
 
-  if (!atExpectedChat()) return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface' };
+  if (!atExpectedChat()) return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface', reason: 'unexpected_chat_url' };
 
   if (prompt === null) {
     const readBy = Math.min(deadline, Date.now() + 25_000);
@@ -228,7 +228,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
   }, prepareBy);
   if (!initial) {
     if (thread && atExpectedChat() && button(root(), 'Stop streaming')) return { code: 'otter_thread_busy' };
-    return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface' };
+    return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface', reason: 'composer_not_found' };
   }
 
   const selected = toggle => {
@@ -285,7 +285,9 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
   }
   if (!editor || !inWorkMode() || !cleanNewThreadDom()) {
     if (globalThis.__otter2apiFiles) delete globalThis.__otter2apiFiles[runId];
-    return { code: thread || cleanNewThreadDom() ? 'otter_work_unavailable' : 'otter_interface' };
+    return thread || cleanNewThreadDom()
+      ? { code: 'otter_work_unavailable' }
+      : { code: 'otter_interface', reason: 'dirty_new_chat_dom' };
   }
   if (options?.prepareOnly) return { ready: true };
 
@@ -317,7 +319,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
 
     if (isCancelled()) return { code: 'client_cancelled' };
     if (!atExpectedChat() || !idleThread() || !inWorkMode() || !activeEditor || !visible(activeEditor) || !insert(activeEditor)) {
-      return { code: 'otter_interface' };
+      return { code: 'otter_interface', reason: 'composer_insert_failed' };
     }
 
     if (expectFiles > 0) {
@@ -333,7 +335,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
           break;
         }
         if (!atExpectedChat() || !idleThread() || !inWorkMode()) {
-          uploadOutcome = { code: 'otter_interface' };
+          uploadOutcome = { code: 'otter_interface', reason: 'page_changed_during_upload' };
           break;
         }
         let tracked = null;
@@ -399,7 +401,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     if (globalThis.__otter2apiFiles) delete globalThis.__otter2apiFiles[runId];
     if (globalThis.__otter2apiCancelled) delete globalThis.__otter2apiCancelled[runId];
   }
-  if (!submit || !atExpectedChat() || !idleThread() || !cleanNewThreadDom()) return { code: 'otter_interface' };
+  if (!submit || !atExpectedChat() || !idleThread() || !cleanNewThreadDom()) return { code: 'otter_interface', reason: 'send_button_unavailable' };
   if (!inWorkMode()) return { code: 'otter_work_unavailable' };
 
   const oldReplies = new Set(buttons(root(), 'Retry response generation'));

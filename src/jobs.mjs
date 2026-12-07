@@ -16,6 +16,7 @@ const QUEUED_TTL = 60 * 60_000;
 const TERMINAL_TTL = 7 * 24 * 60 * 60_000;
 const NOT_SUBMITTED_CODES = new Set([
   'otter_unavailable',
+  'otter_network_error',
   'otter_login',
   'otter_interface',
   'otter_work_unavailable',

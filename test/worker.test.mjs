@@ -672,3 +672,189 @@ test('worker recovers from poisoned classic tab using a fresh tab for workSeed, 
   for (let i = 0; i < 20; i++) await setImmediate();
   assert.ok(removed.includes(createdBeforeCancel + 1), 'cancelling during chrome.tabs.create must close the newly opened tab');
 });
+
+test('worker classifies Chrome error pages, proxy/network errors, login redirects, and injection failures cleanly', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'otter2api-worker-neterr-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await cp(new URL('../extension/', import.meta.url), directory, { recursive: true });
+  await writeFile(join(directory, 'package.json'), '{"type":"module"}');
+  await writeFile(join(directory, 'pairing.js'), 'export const endpoint = "ws://local/worker", token = "test";');
+
+  const outbound = [];
+  const removed = [];
+  let nextTabId = 0;
+  let currentTabUrl = 'https://otter.ai/otter-chat';
+  let scriptOutcome = async () => [{ result: { submitted: true } }];
+  let socket;
+  const ignored = { addListener() {} };
+
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 404 }));
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    send(data) { outbound.push(JSON.parse(data)); }
+    receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
+  };
+  globalThis.chrome = {
+    action: { setBadgeText: async () => {}, setTitle: async () => {}, onClicked: ignored },
+    alarms: { create: async () => {}, onAlarm: ignored },
+    runtime: { onStartup: ignored, onInstalled: ignored },
+    tabs: {
+      onUpdated: ignored,
+      create: async () => ({ id: ++nextTabId }),
+      get: async id => ({ id, status: 'complete', url: currentTabUrl }),
+      update: async id => ({ id }),
+      remove: async id => { removed.push(id); },
+    },
+    scripting: {
+      executeScript: opts => scriptOutcome(opts),
+    },
+  };
+  t.after(() => {
+    globalThis.WebSocket = originalSocket;
+    delete globalThis.chrome;
+  });
+
+  await import(pathToFileURL(join(directory, 'worker.js')).href);
+  socket.onopen();
+  socket.receive({ type: 'ready' });
+
+  const runCase = async (id, tabUrl, fn) => {
+    currentTabUrl = tabUrl;
+    scriptOutcome = fn;
+    const start = outbound.length;
+    socket.receive({ type: 'run', mode: 'work', id, prompt: `Case ${id}`, timeout_ms: 285_000 });
+    for (let i = 0; i < 80; i++) {
+      const reply = outbound.slice(start).find(m => m.id === id && m.type === 'error');
+      if (reply) return reply;
+      await setImmediate();
+    }
+    assert.fail(`Timed out waiting for error reply on ${id}`);
+  };
+
+  // 1. tab.url is chrome-error://chromewebdata/
+  const errChromeUrl = await runCase('c-url', 'chrome-error://chromewebdata/', async () => [{ result: { submitted: true } }]);
+  assert.deepEqual(errChromeUrl, { type: 'error', id: 'c-url', code: 'otter_network_error', reason: 'chrome_error_page' });
+  assert.ok(removed.includes(1), 'chrome-error tab must be closed');
+
+  // 2. executeScript rejects on error page / proxy / auth (even with query noise) / closed tab / generic scripting error (including TypeError reading 'proxy')
+  for (const [id, errFactory, expected] of [
+    ['c-frame-err', () => new Error('Frame with ID 0 is showing error page.'), { code: 'otter_network_error', reason: 'chrome_error_page' }],
+    ['c-chrome-err-access', () => new Error('Cannot access contents of url "chrome-error://chromewebdata/". Extension manifest must request permission.'), { code: 'otter_network_error', reason: 'chrome_error_page' }],
+    ['c-proxy', () => new Error('net::ERR_PROXY_CONNECTION_FAILED'), { code: 'otter_network_error', reason: 'proxy_or_network_error' }],
+    ['c-auth', () => new Error('Cannot access contents of url "https://accounts.google.com/o/oauth2/auth?err_code=1&proxy=0". Extension manifest must request permission.'), { code: 'otter_login' }],
+    ['c-closed', () => new Error('No tab with id: 42.'), { code: 'otter_unavailable', reason: 'tab_closed' }],
+    ['c-proxy-prop', () => new TypeError("Cannot read properties of undefined (reading 'proxy')"), { code: 'otter_interface', reason: 'script_injection_failed' }],
+    ['c-generic', () => new Error('Unexpected scripting error'), { code: 'otter_interface', reason: 'script_injection_failed' }],
+  ]) {
+    const removedBefore = removed.length;
+    const reply = await runCase(id, 'https://otter.ai/otter-chat', async () => { throw errFactory(); });
+    assert.deepEqual(reply, { type: 'error', id, ...expected });
+    assert.ok(removed.length > removedBefore, `tab should close on failure for ${id}`);
+  }
+
+  // 3. runInOtter returns { code: 'otter_interface', reason: 'composer_not_found' } (and strips unallowlisted reason)
+  const composerReply = await runCase('c-comp', 'https://otter.ai/otter-chat', async () => [{ result: { code: 'otter_interface', reason: 'composer_not_found' } }]);
+  assert.deepEqual(composerReply, { type: 'error', id: 'c-comp', code: 'otter_interface', reason: 'composer_not_found' });
+  const badReasonReply = await runCase('c-bad-reason', 'https://otter.ai/otter-chat', async () => [{ result: { code: 'otter_interface', reason: 'untrusted_arbitrary_reason' } }]);
+  assert.deepEqual(badReasonReply, { type: 'error', id: 'c-bad-reason', code: 'otter_interface' });
+
+  // 4. Error AFTER submitted=true becomes otter_read_lost (never 'NOT sent' otter_network_error)
+  currentTabUrl = 'https://otter.ai/otter-chat';
+  scriptOutcome = async ({ func }) => {
+    if (func.name === 'runInOtter') return [{ result: { submitted: true } }];
+    throw new Error('net::ERR_PROXY_CONNECTION_FAILED');
+  };
+  const postStart = outbound.length;
+  socket.receive({ type: 'run', mode: 'work', id: 'c-after-submit', prompt: 'Submitted then drop', timeout_ms: 285_000 });
+  let afterSubmitReply;
+  for (let i = 0; i < 80; i++) {
+    afterSubmitReply = outbound.slice(postStart).find(m => m.id === 'c-after-submit' && m.type === 'error');
+    if (afterSubmitReply) break;
+    await setImmediate();
+  }
+  assert.deepEqual(afterSubmitReply, { type: 'error', id: 'c-after-submit', code: 'otter_read_lost', reason: 'proxy_or_network_error' });
+
+  // 5. handleFetchThread when fetch throws TypeError('Failed to fetch') during an active job emits otter_read_lost (never otter_network_error)
+  currentTabUrl = 'https://otter.ai/otter-chat';
+  scriptOutcome = async () => new Promise(() => {}); // keep c-active-hold open so activeJobs.size > 0
+  socket.receive({ type: 'run', mode: 'work', id: 'c-active-hold', prompt: 'Hold slot', timeout_ms: 285_000 });
+  for (let i = 0; i < 20 && !outbound.some(m => m.id === 'c-active-hold' && m.phase === 'preparing_message'); i++) await setImmediate();
+
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('Failed to fetch'); });
+  const readStart = outbound.length;
+  socket.receive({
+    type: 'fetch_thread',
+    id: 'c-read-neterr',
+    timeout_ms: 45_000,
+    thread_url: 'https://otter.ai/otter-chat?threadUUID=12121212-1212-4212-8212-121212121212',
+  });
+  let readErr;
+  for (let i = 0; i < 40; i++) {
+    readErr = outbound.slice(readStart).find(m => m.id === 'c-read-neterr' && m.type === 'error');
+    if (readErr) break;
+    await setImmediate();
+  }
+  assert.deepEqual(readErr, { type: 'error', id: 'c-read-neterr', code: 'otter_read_lost', reason: 'proxy_or_network_error' });
+  socket.receive({ type: 'cancel', id: 'c-active-hold' });
+  await setImmediate();
+
+  // 6. recoverClassicShell seeing chrome-error:// aborts immediately without putting seedThread into badSeeds
+  const seedThread = 'https://otter.ai/otter-chat?threadUUID=abababab-abab-4bab-8bab-abababababab';
+  let navStage = 0;
+  currentTabUrl = 'https://otter.ai/otter-chat';
+  globalThis.chrome.tabs.get = async id => ({
+    id,
+    status: 'complete',
+    url: navStage === 0 ? 'https://otter.ai/otter-chat' : (navStage === 1 ? 'chrome-error://chromewebdata/' : (navStage === 2 ? seedThread : 'https://otter.ai/otter-chat')),
+  });
+  const seedOpened = [];
+  globalThis.chrome.tabs.create = async ({ url }) => {
+    const id = ++nextTabId;
+    seedOpened.push(url);
+    if (url === seedThread && navStage >= 2) navStage = 2;
+    return { id };
+  };
+  scriptOutcome = async ({ func }) => {
+    if (func.name === 'runInOtter') {
+      if (navStage === 0) {
+        navStage = 1;
+        return [{ result: { code: 'otter_classic_shell' } }];
+      }
+      return [{ result: { submitted: true } }];
+    }
+    if (func.name === 'triggerSidebarAiChat') {
+      navStage = 3;
+      return [{ result: { clicked: true } }];
+    }
+    if (func.name === 'readOtterRun') {
+      return [{ result: { text: 'Seed recovered after VPN back', thread_url: seedThread } }];
+    }
+    return [{ result: true }];
+  };
+  const recNetStart = outbound.length;
+  socket.receive({ type: 'run', mode: 'work', id: 'c-rec-neterr', prompt: 'Drop during seed', seed_thread_url: seedThread, timeout_ms: 285_000 });
+  let recNetErr;
+  for (let i = 0; i < 80; i++) {
+    recNetErr = outbound.slice(recNetStart).find(m => m.id === 'c-rec-neterr' && m.type === 'error');
+    if (recNetErr) break;
+    await setImmediate();
+  }
+  assert.deepEqual(recNetErr, { type: 'error', id: 'c-rec-neterr', code: 'otter_network_error', reason: 'chrome_error_page' });
+
+  // Now network returns: fast-path STILL has seedThread (was NOT poisoned in badSeeds!) and succeeds
+  navStage = 2;
+  const afterNetStart = outbound.length;
+  socket.receive({ type: 'run', mode: 'work', id: 'c-rec-ok', prompt: 'Network restored', seed_thread_url: seedThread, timeout_ms: 285_000 });
+  let afterNetOk;
+  for (let i = 0; i < 80; i++) {
+    afterNetOk = outbound.slice(afterNetStart).find(m => m.id === 'c-rec-ok' && m.type === 'result');
+    if (afterNetOk) break;
+    await setImmediate();
+  }
+  assert.equal(afterNetOk?.text, 'Seed recovered after VPN back');
+  assert.equal(seedOpened.at(-1), seedThread, 'seedThread must NOT be marked bad on network error');
+});

@@ -120,6 +120,7 @@ codex mcp add otter2api -- "$node" "$server"
 | `otter_login` или `otter_work_unavailable` | В обычном браузере войди в Otter и проверь режим Work; в headless-режиме запусти `.\Start-Headless.cmd -Login`. |
 | `otter_thread_empty` | Otter показал экран нового чата по старой ссылке. Проверь аккаунт и доступ к истории. |
 | `otter_unavailable` / `otter_not_submitted` | Вкладка чата не загрузилась до отправки — сообщение **не отправлялось**, можно безопасно повторить новое задание. |
+| `otter_network_error` | Браузер не смог достучаться до `otter.ai` (упал VPN, интернет или системный прокси Windows). Проверь сеть/VPN и параметры прокси в Windows и повтори задание. |
 | `otter_thread_generating` / `otter_thread_busy` | Otter ещё генерирует ответ в этом чате. Проверь `otter_fetch_thread` чуть позже вместо повторного `otter_submit`. |
 | `otter_remote_error` | Сам Otter завершил ход с ошибкой (`is_error`). Открой чат по ссылке или отправь задание заново. |
 | `otter_timeout` или `otter_idle_timeout` | Проверь `submitted` в статусе: если `true`, вызови `otter_fetch_thread` по `job_id` перед повторной отправкой. |

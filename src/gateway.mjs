@@ -22,6 +22,7 @@ const errors = {
   otter_timeout: [504, 'The gateway did not capture a completed answer before the deadline. Check the original Otter chat before retrying.'],
   otter_idle_timeout: [504, 'No visible response progress was detected before the inactivity limit and the final check found no completed answer. Read the existing chat before retrying.'],
   otter_unavailable: [503, 'Otter Chat did not finish loading before the message was sent. The task was NOT submitted — safe to retry.'],
+  otter_network_error: [503, 'Browser could not reach otter.ai (network, VPN, or system proxy error). Check internet, VPN, or Windows proxy settings and retry. The message was NOT sent.'],
   otter_not_submitted: [409, 'This job was never submitted to Otter. Do not reuse an earlier chat reply; submit a new job instead.'],
   otter_read_lost: [502, 'The browser lost the page state after submission. Read the existing chat before retrying.'],
   otter_login: [503, 'Sign in to Otter in the browser profile used by Otter2API, or run .\\Start-Headless.cmd -Login for headless mode.'],
@@ -45,10 +46,28 @@ const errors = {
   client_cancelled: [499, 'The client cancelled the task.'],
 };
 
-function failure(code) {
+const errorReasons = {
+  chrome_error_page: [['otter_network_error', 'otter_read_lost'], 'Chrome showed an error page instead of loading otter.ai'],
+  proxy_or_network_error: [['otter_network_error', 'otter_read_lost'], 'network or proxy connection failed'],
+  host_access_denied: [['otter_unavailable', 'otter_read_lost'], 'Chrome blocked script access on the redirected page'],
+  tab_closed: [['otter_unavailable', 'otter_read_lost'], 'browser tab was closed before completion'],
+  frame_removed: [['otter_unavailable', 'otter_read_lost'], 'browser frame navigated away during execution'],
+  script_injection_failed: [['otter_interface', 'otter_read_lost'], 'extension script injection failed'],
+  unexpected_chat_url: [['otter_interface'], 'page navigated away from expected Otter chat URL'],
+  composer_not_found: [['otter_interface'], 'chat input box did not render in time'],
+  dirty_new_chat_dom: [['otter_interface'], 'new-chat tab still contained previous turn controls'],
+  composer_insert_failed: [['otter_interface'], 'could not insert prompt text into chat input'],
+  page_changed_during_upload: [['otter_interface'], 'chat state changed while uploading attachments'],
+  send_button_unavailable: [['otter_interface'], 'send button stayed disabled or disappeared'],
+};
+
+function failure(code, reason) {
   const known = Object.hasOwn(errors, code) ? code : 'otter_answer';
   const [status, message] = errors[known];
-  return new GatewayError(status, known, message);
+  const entry = typeof reason === 'string' && Object.hasOwn(errorReasons, reason) ? errorReasons[reason] : null;
+  const detail = entry && entry[0].includes(known) ? entry[1] : null;
+  const combined = detail ? `${message} (${detail})` : message;
+  return new GatewayError(status, known, combined.length > 500 ? `${combined.slice(0, 497)}...` : combined);
 }
 
 function equals(input, expected) {
@@ -419,7 +438,7 @@ export function createGateway({
           const url = threadUrl(msg.thread_url);
           if (url) activeJob.linkThread(url);
         }
-        if (msg.type === 'error') activeJob.finish(failure(msg.code));
+        if (msg.type === 'error') activeJob.finish(failure(msg.code, msg.reason));
         if (msg.type === 'result') {
           const content = typeof msg.text === 'string' ? msg.text.trim() : '';
           const url = threadUrl(msg.thread_url);
@@ -432,7 +451,7 @@ export function createGateway({
       } else {
         const pendingRead = typeof msg?.id === 'string' ? pendingReads.get(msg.id) : null;
         if (pendingRead && pendingRead.owner === socket) {
-          if (msg.type === 'error') pendingRead.finish(failure(msg.code));
+          if (msg.type === 'error') pendingRead.finish(failure(msg.code, msg.reason));
           if (msg.type === 'result') {
             const content = typeof msg.text === 'string' ? msg.text.trim() : '';
             const url = threadUrl(msg.thread_url);
