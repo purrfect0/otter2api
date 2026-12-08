@@ -858,3 +858,230 @@ test('worker classifies Chrome error pages, proxy/network errors, login redirect
   assert.equal(afterNetOk?.text, 'Seed recovered after VPN back');
   assert.equal(seedOpened.at(-1), seedThread, 'seedThread must NOT be marked bad on network error');
 });
+
+test('worker skips clearStagedFiles when closing tab, bounds clearStagedFiles wait when keeping tab, and passes injectImmediately on cancel', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'otter2api-worker-finally-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await cp(new URL('../extension/', import.meta.url), directory, { recursive: true });
+  await writeFile(join(directory, 'package.json'), '{"type":"module"}');
+  await writeFile(join(directory, 'pairing.js'), 'export const endpoint = "ws://local/worker", token = "test";');
+
+  const outbound = [];
+  const removed = [];
+  const scriptCalls = [];
+  let socket;
+  let nextTabId = 0;
+  let clearMode = 'hang';
+  let submitOutcome = [{ result: { code: 'otter_interface', reason: 'send_button_unavailable' } }];
+  const ignored = { addListener() {} };
+
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 404 }));
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    send(data) {
+      const msg = JSON.parse(data);
+      outbound.push(msg);
+      if (msg.type === 'file_chunk_req') {
+        socket.receive({ type: 'file_chunk_res', req_id: msg.req_id, data_b64: Buffer.from('A').toString('base64'), bytes: 1, eof: true });
+      }
+    }
+    receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
+  };
+  globalThis.chrome = {
+    action: { setBadgeText: async () => {}, setTitle: async () => {}, onClicked: ignored },
+    alarms: { create: async () => {}, onAlarm: ignored },
+    runtime: { onStartup: ignored, onInstalled: ignored },
+    tabs: {
+      onUpdated: ignored,
+      create: async () => ({ id: ++nextTabId }),
+      get: async id => ({ id, status: 'complete', url: id >= 2 ? 'https://otter.ai/otter-chat?threadUUID=11111111-1111-4111-8111-111111111111' : 'https://otter.ai/otter-chat' }),
+      update: async id => ({ id }),
+      remove: async id => { removed.push(id); },
+    },
+    scripting: {
+      executeScript: opts => {
+        scriptCalls.push({ fn: opts.func?.name, injectImmediately: opts.injectImmediately });
+        if (opts.func?.name === 'clearStagedFiles' && clearMode === 'hang') {
+          return new Promise(() => {});
+        }
+        if (opts.func?.name === 'runInOtter') {
+          if (opts.args[4]?.prepareOnly) return Promise.resolve([{ result: { ready: true } }]);
+          if (opts.args[4]?.expectFiles === 1 || opts.args[0] === 'Cancel me') return Promise.resolve(submitOutcome);
+        }
+        return Promise.resolve([{ result: true }]);
+      },
+    },
+  };
+  t.after(() => {
+    globalThis.WebSocket = originalSocket;
+    delete globalThis.chrome;
+  });
+
+  await import(pathToFileURL(join(directory, 'worker.js')).href);
+  socket.onopen();
+  socket.receive({ type: 'ready' });
+
+  // 1. New chat (shouldCloseTab=true on !job.thread): clearStagedFiles MUST NOT run; closes tab and replies fast even if executeScript hangs
+  const errStart = outbound.length;
+  socket.receive({
+    type: 'run', mode: 'work', id: 'hang-close', prompt: 'Close tab case', timeout_ms: 285_000,
+    files: [{ id: 'f1', name: 'diff.txt', mime: 'text/plain', size: 1 }],
+  });
+  let closeReply;
+  for (let i = 0; i < 60; i++) {
+    closeReply = outbound.slice(errStart).find(m => m.id === 'hang-close' && m.type === 'error');
+    if (closeReply) break;
+    await setImmediate();
+  }
+  assert.deepEqual(closeReply, { type: 'error', id: 'hang-close', code: 'otter_interface', reason: 'send_button_unavailable' });
+  assert.ok(removed.includes(1), 'new-chat failure tab must be closed');
+  assert.equal(scriptCalls.some(c => c.fn === 'clearStagedFiles'), false, 'must skip clearStagedFiles when tab is closed');
+
+  // 2. Existing thread (shouldCloseTab=false on otter_interface): clearStagedFiles runs with injectImmediately=true and does not hang past bounded timeout
+  const threadUrlValue = 'https://otter.ai/otter-chat?threadUUID=11111111-1111-4111-8111-111111111111';
+  const keepStart = outbound.length;
+  socket.receive({
+    type: 'run', mode: 'work', id: 'hang-keep', prompt: 'Keep tab case', thread_url: threadUrlValue, timeout_ms: 285_000,
+    files: [{ id: 'f1', name: 'diff.txt', mime: 'text/plain', size: 1 }],
+  });
+  let keepReply;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    keepReply = outbound.slice(keepStart).find(m => m.id === 'hang-keep' && m.type === 'error');
+    if (keepReply) break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.deepEqual(keepReply, { type: 'error', id: 'hang-keep', code: 'otter_interface', reason: 'send_button_unavailable' });
+  assert.equal(removed.includes(2), false, 'existing thread non-closing failure keeps tab open');
+  const clearCall = scriptCalls.find(c => c.fn === 'clearStagedFiles');
+  assert.equal(clearCall?.injectImmediately, true, 'clearStagedFiles must pass injectImmediately: true');
+
+  // 3. cancelOtterRun also uses injectImmediately: true
+  const runsBeforeCancel = scriptCalls.filter(c => c.fn === 'runInOtter').length;
+  submitOutcome = new Promise(() => {});
+  socket.receive({
+    type: 'run', mode: 'work', id: 'cancel-immed', prompt: 'Cancel me', thread_url: threadUrlValue, timeout_ms: 285_000,
+  });
+  for (let i = 0; i < 40 && scriptCalls.filter(c => c.fn === 'runInOtter').length < runsBeforeCancel + 1; i++) await setImmediate();
+  socket.receive({ type: 'cancel', id: 'cancel-immed' });
+  await setImmediate();
+  const cancelCall = scriptCalls.find(c => c.fn === 'cancelOtterRun');
+  assert.equal(cancelCall?.injectImmediately, true, 'cancelOtterRun must pass injectImmediately: true');
+});
+
+test('worker detects login redirects in waitTabPath, keeps badSeeds clean on transient page_not_loaded, and reports recovery reasons + progress', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'otter2api-worker-recovery-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await cp(new URL('../extension/', import.meta.url), directory, { recursive: true });
+  await writeFile(join(directory, 'package.json'), '{"type":"module"}');
+  await writeFile(join(directory, 'pairing.js'), 'export const endpoint = "ws://local/worker", token = "test";');
+
+  const seedThread = 'https://otter.ai/otter-chat?threadUUID=dededede-dede-4ded-8ded-dededededede';
+  const outbound = [];
+  const opened = [];
+  const currentTabUrls = new Map();
+  let nextTabId = 0;
+  let socket;
+  let scenario = 'login_otter';
+  const ignored = { addListener() {} };
+
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 404 }));
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    send(data) { outbound.push(JSON.parse(data)); }
+    receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
+  };
+  globalThis.chrome = {
+    action: { setBadgeText: async () => {}, setTitle: async () => {}, onClicked: ignored },
+    alarms: { create: async () => {}, onAlarm: ignored },
+    runtime: { onStartup: ignored, onInstalled: ignored },
+    tabs: {
+      onUpdated: ignored,
+      create: async ({ url }) => { const id = ++nextTabId; opened.push({ id, url }); currentTabUrls.set(id, url); return { id }; },
+      get: async id => {
+        const openedUrl = currentTabUrls.get(id);
+        if (openedUrl === 'https://otter.ai/otter-chat') return { id, status: 'complete', url: openedUrl };
+        if (scenario === 'login_otter') return { id, status: 'complete', url: 'https://otter.ai/signin' };
+        if (scenario === 'login_google') return { id, status: 'complete', url: 'https://accounts.google.com/o/oauth2/auth' };
+        return { id, status: 'complete', url: openedUrl };
+      },
+      update: async id => ({ id }),
+      remove: async () => {},
+    },
+    scripting: {
+      executeScript: async ({ func, target }) => {
+        const openedUrl = currentTabUrls.get(target.tabId);
+        if (func.name === 'runInOtter') {
+          if (openedUrl === 'https://otter.ai/otter-chat' && scenario !== 'recovered') {
+            return [{ result: { code: 'otter_classic_shell' } }];
+          }
+          return [{ result: { submitted: true } }];
+        }
+        if (func.name === 'triggerSidebarAiChat') {
+          if (scenario === 'transient_not_loaded') return [{ result: { clicked: false, reason: 'page_not_loaded' } }];
+          if (scenario === 'sidebar_missing') return [{ result: { clicked: false, reason: 'sidebar_not_found' } }];
+          if (scenario === 'recovered') {
+            currentTabUrls.set(target.tabId, 'https://otter.ai/otter-chat');
+            return [{ result: { clicked: true } }];
+          }
+        }
+        if (func.name === 'readOtterRun') {
+          return [{ result: { text: 'Recovered answer', thread_url: seedThread } }];
+        }
+        return [{ result: true }];
+      },
+    },
+  };
+  t.after(() => {
+    globalThis.WebSocket = originalSocket;
+    delete globalThis.chrome;
+  });
+
+  await import(pathToFileURL(join(directory, 'worker.js')).href);
+  socket.onopen();
+  socket.receive({ type: 'ready' });
+
+  const runPrompt = async (id, waitType = 'error') => {
+    const start = outbound.length;
+    socket.receive({ type: 'run', mode: 'work', id, prompt: `Job ${id}`, seed_thread_url: seedThread, timeout_ms: 285_000 });
+    for (let i = 0; i < 80; i++) {
+      const msg = outbound.slice(start).find(m => m.id === id && m.type === waitType);
+      if (msg) return { reply: msg, events: outbound.slice(start).filter(m => m.id === id) };
+      await setImmediate();
+    }
+    assert.fail(`Timed out waiting for ${id}`);
+  };
+
+  // 1. Login redirect during seed recovery -> otter_login (never otter_work_unavailable)
+  scenario = 'login_otter';
+  assert.deepEqual((await runPrompt('rec-login-1')).reply, { type: 'error', id: 'rec-login-1', code: 'otter_login' });
+  scenario = 'login_google';
+  assert.deepEqual((await runPrompt('rec-login-2')).reply, { type: 'error', id: 'rec-login-2', code: 'otter_login' });
+
+  // 2. Transient page_not_loaded across all attempts -> otter_unavailable + page_not_loaded, seed NOT poisoned, preparing_message refreshed
+  scenario = 'transient_not_loaded';
+  const transient = await runPrompt('rec-not-loaded');
+  assert.deepEqual(transient.reply, { type: 'error', id: 'rec-not-loaded', code: 'otter_unavailable', reason: 'page_not_loaded' });
+  const prepCount = transient.events.filter(e => e.type === 'progress' && e.phase === 'preparing_message').length;
+  assert.ok(prepCount >= 2, `expected refreshed preparing_message progress events, got ${prepCount}`);
+
+  // 3. Seed STILL usable when Otter becomes responsive on next job
+  scenario = 'recovered';
+  const openedBeforeOk = opened.length;
+  const okRun = await runPrompt('rec-now-ok', 'result');
+  assert.equal(okRun.reply.text, 'Recovered answer');
+  assert.ok(opened.slice(openedBeforeOk).some(o => o.url === seedThread), 'seedThread must NOT be marked bad on page_not_loaded');
+
+  // 4. Non-transient sidebar_not_found -> otter_work_unavailable with reason sidebar_not_found
+  scenario = 'sidebar_missing';
+  const missing = await runPrompt('rec-sidebar-missing');
+  assert.deepEqual(missing.reply, { type: 'error', id: 'rec-sidebar-missing', code: 'otter_work_unavailable', reason: 'sidebar_not_found' });
+});

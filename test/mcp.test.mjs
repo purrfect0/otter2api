@@ -45,6 +45,9 @@ test('the installed MCP launch command exposes otter_ask over stdio from a diffe
   assert.equal(tools.find(tool => tool.name === 'otter_ask').inputSchema.properties.files.type, 'array');
   assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.google_docs, undefined);
   assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.drive_files, undefined);
+  assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.effort, undefined);
+  assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.reasoning_effort, undefined);
+  assert.match(tools.find(tool => tool.name === 'otter_submit').description, /do not pass effort/i);
   assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.files.type, 'array');
   assert.equal(tools.find(tool => tool.name === 'otter_submit').inputSchema.properties.conversation_key.type, 'string');
   assert.deepEqual(tools.find(tool => tool.name === 'otter_status').inputSchema.required, ['job_id']);

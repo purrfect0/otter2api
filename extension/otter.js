@@ -286,7 +286,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
   if (!editor || !inWorkMode() || !cleanNewThreadDom()) {
     if (globalThis.__otter2apiFiles) delete globalThis.__otter2apiFiles[runId];
     return thread || cleanNewThreadDom()
-      ? { code: 'otter_work_unavailable' }
+      ? { code: 'otter_work_unavailable', reason: 'work_toggle_unavailable' }
       : { code: 'otter_interface', reason: 'dirty_new_chat_dom' };
   }
   if (options?.prepareOnly) return { ready: true };
@@ -300,7 +300,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     if (expectFiles > 0) {
       const staged = globalThis.__otter2apiFiles?.[runId];
       if (!Array.isArray(staged) || staged.length !== expectFiles || staged.some(item => !item?.ready || !Array.isArray(item.chunks))) {
-        return { code: 'otter_upload_failed' };
+        return { code: 'otter_upload_failed', reason: 'upload_staging_incomplete' };
       }
       const findFileInput = () => document.querySelector?.('input[data-testid="chat-local-file-input"], input[type="file"][data-testid*="local-file"]');
       const fileInput = await until(() => findFileInput(), Math.min(deadline, Date.now() + 10_000));
@@ -328,6 +328,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
       let lastActivity = uploadStart;
       let prevSig = '';
       let sendEnabledSince = 0;
+      let partialIdleSince = 0;
       let uploadOutcome = null;
       while (Date.now() < uploadDeadline) {
         if (isCancelled()) {
@@ -349,7 +350,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
           tracked = null;
         }
         if (tracked?.some(u => u?.status === 'error' || u?.status === 'failed' || u?.status === 'deleted')) {
-          uploadOutcome = { code: 'otter_upload_failed' };
+          uploadOutcome = { code: 'otter_upload_failed', reason: 'upload_rejected_by_otter' };
           break;
         }
         const candidate = button(root(), 'Send message');
@@ -362,6 +363,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
         if (sig !== prevSig) {
           prevSig = sig;
           lastActivity = nowMs;
+          partialIdleSince = 0;
         }
         if (canSend && readyCount === expectFiles && activeCount === 0 && !hasUnknown) {
           submit = candidate;
@@ -376,18 +378,27 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
         } else {
           sendEnabledSince = 0;
         }
+        if (tracked && tracked.length > 0 && tracked.length < expectFiles && activeCount === 0 && !hasUnknown && canSend) {
+          partialIdleSince ||= nowMs;
+          if (nowMs - partialIdleSince >= 15_000) {
+            uploadOutcome = { code: 'otter_upload_failed', reason: 'upload_partial_limit' };
+            break;
+          }
+        } else {
+          partialIdleSince = 0;
+        }
         if (!tracked?.length && nowMs - uploadStart >= 12_000) {
-          uploadOutcome = { code: 'otter_upload_failed' };
+          uploadOutcome = { code: 'otter_upload_failed', reason: 'upload_not_started' };
           break;
         }
         if (nowMs - lastActivity >= 90_000) {
-          uploadOutcome = { code: 'otter_upload_failed' };
+          uploadOutcome = { code: 'otter_upload_failed', reason: 'upload_timeout' };
           break;
         }
         await delay();
       }
       if (uploadOutcome) return uploadOutcome;
-      if (!submit) return { code: 'otter_upload_failed' };
+      if (!submit) return { code: 'otter_upload_failed', reason: 'upload_timeout' };
     } else {
       submit = await until(() => {
         if (isCancelled()) return { cancelled: true };
@@ -402,7 +413,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     if (globalThis.__otter2apiCancelled) delete globalThis.__otter2apiCancelled[runId];
   }
   if (!submit || !atExpectedChat() || !idleThread() || !cleanNewThreadDom()) return { code: 'otter_interface', reason: 'send_button_unavailable' };
-  if (!inWorkMode()) return { code: 'otter_work_unavailable' };
+  if (!inWorkMode()) return { code: 'otter_work_unavailable', reason: 'work_toggle_unavailable' };
 
   const oldReplies = new Set(buttons(root(), 'Retry response generation'));
   const previousTurns = thread ? buttons(root(), 'Edit message').length : 0;
@@ -603,9 +614,9 @@ export function clearOtterRunCancel(runId) {
 
 export async function triggerSidebarAiChat(deadline, options = null) {
   const now = Date.now();
-  const end = Math.min(deadline ?? now + 15_000, now + 15_000);
+  const end = Math.min(deadline ?? now + 22_000, now + 22_000);
   const cleanWaitUntil = options?.waitCleanShell
-    ? (end - now > 1_000 ? Math.min(end - 500, now + 12_000) : end)
+    ? (end - now > 1_000 ? Math.min(end - 500, now + 15_000) : end)
     : 0;
   const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
   const clickable = 'a,button,[role="button"],[role="link"]';
@@ -643,7 +654,8 @@ export async function triggerSidebarAiChat(deadline, options = null) {
     }
     await new Promise(resolve => setTimeout(resolve, 200));
   }
-  return { clicked: false };
+  const hasShell = Boolean(document.querySelector?.('#main-content, main, [role="main"], nav, aside, [role="navigation"]'));
+  return { clicked: false, reason: hasShell ? 'sidebar_not_found' : 'page_not_loaded' };
 }
 
 export async function triggerNewChatButton(deadline) {

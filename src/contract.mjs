@@ -7,7 +7,7 @@ export const MAX_PROMPT = 18_000;
 const OTTER_MESSAGE_LIMIT = 10_000;
 export const MAX_ANSWER = 200_000;
 export const MODEL = 'otter';
-export const VERSION = '0.7.2';
+export const VERSION = '0.7.3';
 export const MAX_STATUS_WAIT_MS = 25_000;
 
 export class GatewayError extends Error {
@@ -58,6 +58,11 @@ const completionSchema = z.strictObject({
 
 function rejectLegacySourceParams(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return;
+  const hasEffort = (Object.hasOwn(body, 'effort') && body.effort !== undefined) ||
+    (Object.hasOwn(body, 'reasoning_effort') && body.reasoning_effort !== undefined);
+  if (hasEffort) {
+    throw new GatewayError(400, 'invalid_request', 'Do not pass effort or reasoning_effort. Otter2API automatically enforces max reasoning effort in the browser extension.');
+  }
   const hasDocs = Object.hasOwn(body, 'google_docs') && body.google_docs !== undefined;
   const hasDrive = Object.hasOwn(body, 'drive_files') && body.drive_files !== undefined;
   if (hasDocs || hasDrive) {

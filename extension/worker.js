@@ -49,6 +49,18 @@ const ALLOWED_REASONS = new Set([
   'composer_insert_failed',
   'page_changed_during_upload',
   'send_button_unavailable',
+  'page_not_loaded',
+  'seed_tab_timeout',
+  'recovery_budget_exhausted',
+  'sidebar_not_found',
+  'new_chat_nav_failed',
+  'classic_shell_persisted',
+  'work_toggle_unavailable',
+  'upload_staging_incomplete',
+  'upload_rejected_by_otter',
+  'upload_not_started',
+  'upload_partial_limit',
+  'upload_timeout',
 ]);
 const NET_ERROR_RE = /\bnet::ERR_[A-Z0-9_]+\b|\bERR_(?:PROXY_[A-Z0-9_]+|TUNNEL_CONNECTION_FAILED|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|NETWORK_CHANGED|CONNECTION_[A-Z0-9_]+|ADDRESS_UNREACHABLE|TIMED_OUT)\b/;
 const sanitizeReason = reason => (typeof reason === 'string' && ALLOWED_REASONS.has(reason) ? reason : null);
@@ -190,7 +202,7 @@ function cancel(job) {
     }
   }
   if (job.tabId !== undefined && !job.readOnly && !job.submitted) {
-    chrome.scripting?.executeScript?.({ target: { tabId: job.tabId }, func: cancelOtterRun, args: [job.id] })?.catch?.(() => {});
+    chrome.scripting?.executeScript?.({ target: { tabId: job.tabId }, injectImmediately: true, func: cancelOtterRun, args: [job.id] })?.catch?.(() => {});
   }
   job.stopWaiting?.();
 }
@@ -255,6 +267,15 @@ async function otterLoaded(job) {
   return 'otter_unavailable';
 }
 
+function isLoginRedirectUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) return false;
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch { return false; }
+  if (parsed.hostname === 'otter.ai') return /(?:login|sign.?in|auth)/i.test(parsed.pathname);
+  return /^(?:accounts\.google\.com|login\.microsoftonline\.com|[\w-]+\.okta\.com|[\w-]+\.auth0\.com)$/i.test(parsed.hostname) ||
+    /^\/(?:login|signin|sign-in|auth|oauth|sso)(?:\/|$)/i.test(parsed.pathname);
+}
+
 async function waitTabPath(job, predicate, timeoutMs = 15_000) {
   const until = Math.min(job.deadline, Date.now() + timeoutMs);
   while (!job.cancelled && Date.now() < until) {
@@ -265,7 +286,10 @@ async function waitTabPath(job, predicate, timeoutMs = 15_000) {
       }
       if (tab.url?.startsWith('https://otter.ai/')) {
         const url = new URL(tab.url);
+        if (/(?:login|sign.?in|auth)/i.test(url.pathname)) return { loginError: true };
         if (predicate(tab, url)) return tab;
+      } else if (tab.status === 'complete' && isLoginRedirectUrl(tab.url)) {
+        return { loginError: true };
       }
     }
     await new Promise(resolve => setTimeout(resolve, 200));
@@ -319,7 +343,7 @@ async function replaceJobTab(job, url) {
 
 async function recoverClassicShell(job, inject, seedUrl = HOME, recoveryDeadline = job.deadline) {
   const boundedDeadline = Math.min(job.deadline, recoveryDeadline);
-  if (boundedDeadline <= Date.now()) return { ok: false };
+  if (boundedDeadline <= Date.now()) return { ok: false, reason: 'recovery_budget_exhausted', transient: true };
   if (!(await replaceJobTab(job, seedUrl))) return { ok: false };
   const boundedJob = boundedDeadline < job.deadline
     ? {
@@ -336,37 +360,55 @@ async function recoverClassicShell(job, inject, seedUrl = HOME, recoveryDeadline
     15_000,
   );
   if (ready?.networkError) return { ok: false, error: 'otter_network_error', reason: 'chrome_error_page' };
-  if (job.cancelled || !ready) return { ok: false };
+  if (ready?.loginError) return { ok: false, error: 'otter_login' };
+  if (job.cancelled) return { ok: false };
+  if (!ready) return { ok: false, reason: 'seed_tab_timeout', transient: true };
   const clickRes = await inject(triggerSidebarAiChat, [boundedDeadline, isHome ? null : { waitCleanShell: true }]);
-  if (job.cancelled || !clickRes?.clicked) return { ok: false };
+  if (job.cancelled) return { ok: false };
+  if (!clickRes?.clicked) {
+    const pageNotLoaded = clickRes?.reason === 'page_not_loaded';
+    return {
+      ok: false,
+      reason: pageNotLoaded ? 'page_not_loaded' : 'sidebar_not_found',
+      transient: pageNotLoaded,
+    };
+  }
   let chatTab = await waitTabPath(
     boundedJob,
     (_, url) => url.pathname === '/otter-chat' && (isHome || !url.searchParams.has('threadUUID')),
-    isHome ? 15_000 : 10_000,
+    isHome ? 15_000 : 4_000,
   );
   if (chatTab?.networkError) return { ok: false, error: 'otter_network_error', reason: 'chrome_error_page' };
+  if (chatTab?.loginError) return { ok: false, error: 'otter_login' };
   if (!isHome && !chatTab && !job.cancelled) {
     const onChat = await waitTabPath(boundedJob, (_, url) => url.pathname === '/otter-chat', 1_000);
     if (onChat?.networkError) return { ok: false, error: 'otter_network_error', reason: 'chrome_error_page' };
+    if (onChat?.loginError) return { ok: false, error: 'otter_login' };
     if (onChat) {
       await inject(triggerNewChatButton, [boundedDeadline]);
       if (job.cancelled) return { ok: false };
       chatTab = await waitTabPath(boundedJob, (_, url) => url.pathname === '/otter-chat' && !url.searchParams.has('threadUUID'), 6_000);
       if (chatTab?.networkError) return { ok: false, error: 'otter_network_error', reason: 'chrome_error_page' };
+      if (chatTab?.loginError) return { ok: false, error: 'otter_login' };
     }
-    if (!chatTab) return { ok: false };
+    if (!chatTab) return { ok: false, reason: 'new_chat_nav_failed' };
   }
-  if (job.cancelled || !chatTab) return { ok: false };
+  if (job.cancelled) return { ok: false };
+  if (!chatTab) return { ok: false, reason: 'new_chat_nav_failed' };
   if (isHome && new URL(chatTab.url).searchParams.has('threadUUID')) {
     await inject(triggerNewChatButton, [boundedDeadline]);
     if (job.cancelled) return { ok: false };
     chatTab = await waitTabPath(boundedJob, (_, url) => url.pathname === '/otter-chat' && !url.searchParams.has('threadUUID'), 6_000);
     if (chatTab?.networkError) return { ok: false, error: 'otter_network_error', reason: 'chrome_error_page' };
-    if (!chatTab) return { ok: false };
+    if (chatTab?.loginError) return { ok: false, error: 'otter_login' };
+    if (!chatTab) return { ok: false, reason: 'new_chat_nav_failed' };
   }
   const err = await otterLoaded(boundedJob);
   if (err === 'otter_network_error') return { ok: false, error: 'otter_network_error', reason: 'chrome_error_page' };
-  return { ok: !err };
+  if (err === 'otter_login') return { ok: false, error: 'otter_login' };
+  if (err === 'otter_unavailable') return { ok: false, reason: 'page_not_loaded', transient: true };
+  if (err) return { ok: false, reason: 'new_chat_nav_failed' };
+  return { ok: true };
 }
 
 async function execute(socket, message) {
@@ -444,6 +486,14 @@ async function execute(socket, message) {
       const prepStage = await Promise.race([withSubmitGate(job, async () => {
         const recoveryDeadline = Math.min(job.deadline, Date.now() + RECOVERY_BUDGET_MS);
         let fastTried = false;
+        let anyRecoveryAttempt = false;
+        let allTransientLoad = true;
+        let lastFailReason = null;
+        const recordFailure = rec => {
+          anyRecoveryAttempt = true;
+          if (!rec?.transient) allTransientLoad = false;
+          if (rec?.reason) lastFailReason = sanitizeReason(rec.reason) ?? lastFailReason;
+        };
         if (!requestedThread && directChatClassic) {
           const fastSeed = await discoverWorkThread(seedThreadUrl);
           if (job.cancelled) return { cancelled: true };
@@ -458,6 +508,7 @@ async function execute(socket, message) {
               if (pairing.activateTabs === true) {
                 await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
               }
+              report('preparing_message');
               const fastRes = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
               if (job.cancelled) return { cancelled: true };
               if (fastRes?.code === 'otter_network_error') {
@@ -466,9 +517,16 @@ async function execute(socket, message) {
               if (!isPreSubmitFailure(fastRes)) {
                 return { result: fastRes };
               }
+              recordFailure({
+                reason: sanitizeReason(fastRes?.reason) ?? (fastRes?.code === 'otter_classic_shell' ? 'classic_shell_persisted' : null),
+                transient: false,
+              });
+              markBadSeed(fastSeed);
+            } else {
+              recordFailure(fastRec);
+              if (!fastRec?.transient) markBadSeed(fastSeed);
             }
             if (job.cancelled) return { cancelled: true };
-            markBadSeed(fastSeed);
             directChatClassic = false;
           }
         }
@@ -498,34 +556,52 @@ async function execute(socket, message) {
           const workSeed = await discoverWorkThread(seedThreadUrl);
           if (job.cancelled) return { cancelled: true };
           if (workSeed) {
+            report('preparing_message');
             const workRec = await recoverClassicShell(job, inject, workSeed, recoveryDeadline);
             if (workRec?.error) return { error: workRec.error, reason: workRec.reason };
             if (workRec?.ok) {
               if (job.cancelled) return { cancelled: true };
+              report('preparing_message');
               res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
               if (res?.code === 'otter_network_error') {
                 return { error: 'otter_network_error', reason: sanitizeReason(res.reason) ?? 'chrome_error_page' };
               }
-              if (isPreSubmitFailure(res)) markBadSeed(workSeed);
+              if (isPreSubmitFailure(res)) {
+                recordFailure({
+                  reason: sanitizeReason(res?.reason) ?? (res?.code === 'otter_classic_shell' ? 'classic_shell_persisted' : null),
+                  transient: false,
+                });
+                markBadSeed(workSeed);
+              }
             } else {
-              markBadSeed(workSeed);
+              recordFailure(workRec);
+              if (!workRec?.transient) markBadSeed(workSeed);
             }
           }
           if (isPreSubmitFailure(res) && !job.cancelled) {
+            report('preparing_message');
             const homeRec = await recoverClassicShell(job, inject, HOME, recoveryDeadline);
             if (homeRec?.error) return { error: homeRec.error, reason: homeRec.reason };
             if (homeRec?.ok) {
               if (job.cancelled) return { cancelled: true };
+              report('preparing_message');
               res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
               if (res?.code === 'otter_network_error') {
                 return { error: 'otter_network_error', reason: sanitizeReason(res.reason) ?? 'chrome_error_page' };
               }
             } else if (!job.cancelled) {
-              return { error: 'otter_work_unavailable' };
+              recordFailure(homeRec);
+              const reason = sanitizeReason(homeRec?.reason ?? lastFailReason);
+              if (anyRecoveryAttempt && allTransientLoad) {
+                return { error: 'otter_unavailable', reason: reason ?? 'page_not_loaded' };
+              }
+              return { error: 'otter_work_unavailable', reason: reason ?? 'recovery_budget_exhausted' };
             }
           }
           if (job.cancelled) return { cancelled: true };
-          if (res?.code === 'otter_classic_shell') return { error: 'otter_work_unavailable' };
+          if (res?.code === 'otter_classic_shell') {
+            return { error: 'otter_work_unavailable', reason: 'classic_shell_persisted' };
+          }
         }
         return { result: res };
       }), stopped.then(() => ({ cancelled: true }))]);
@@ -603,8 +679,9 @@ async function execute(socket, message) {
         });
       }
       if (job.cancelled) return;
-      const code = result?.code === 'otter_classic_shell' ? 'otter_work_unavailable' : result?.code;
-      const reason = sanitizeReason(result?.reason);
+      const isClassicResult = result?.code === 'otter_classic_shell';
+      const code = isClassicResult ? 'otter_work_unavailable' : result?.code;
+      const reason = sanitizeReason(result?.reason) ?? (isClassicResult ? 'classic_shell_persisted' : null);
       if (!readOnly && result?.text) {
         const solvedThread = threadUrl(result.thread_url);
         if (solvedThread) lastWorkThread = solvedThread;
@@ -637,9 +714,6 @@ async function execute(socket, message) {
     };
   } finally {
     activeJobs.delete(id);
-    if (attachedFiles.length > 0 && job.tabId !== undefined) {
-      await chrome.scripting.executeScript({ target: { tabId: job.tabId }, func: clearStagedFiles, args: [id] }).catch(() => {});
-    }
     const closeFailure = [
       'otter_thread_unavailable',
       'otter_thread_empty',
@@ -652,8 +726,17 @@ async function execute(socket, message) {
       'otter_network_error',
       'otter_remote_error',
     ].includes(reply?.code);
-    if (pairing.activateTabs === true || readOnly || !job.thread || closeFailure || (!job.cancelled && reply?.type === 'result')) {
+    const shouldCloseTab = pairing.activateTabs === true || readOnly || !job.thread || closeFailure || (!job.cancelled && reply?.type === 'result');
+    if (shouldCloseTab) {
       await removeTab(job.tabId);
+    } else if (attachedFiles.length > 0 && job.tabId !== undefined) {
+      let clearTimer;
+      await Promise.race([
+        chrome.scripting.executeScript({
+          target: { tabId: job.tabId }, injectImmediately: true, func: clearStagedFiles, args: [id],
+        }).catch(() => {}),
+        new Promise(resolve => { clearTimer = setTimeout(resolve, 2_000); }),
+      ]).finally(() => clearTimeout(clearTimer));
     }
     if (activeJobs.size === 0 && connection !== socket) connect();
   }

@@ -16,7 +16,7 @@ serveStdio(() => {
   const server = new McpServer({ name: 'otter2api', version: VERSION });
   server.registerTool('otter_ask', {
     title: 'Ask Otter AI',
-    description: 'Delegate a task to the signed-in Otter AI Chat and return its answer. Sends the prompt, optional text context, and optional attached local files (up to 10 PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD files, <=25 MiB each / 100 MiB total) to Otter.',
+    description: 'Delegate a task to the signed-in Otter AI Chat and return its answer. Allowed fields: prompt, files, context (do not pass effort/reasoning_effort; max reasoning effort is enforced automatically). Attach up to 10 local files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each / 100 MiB total).',
     inputSchema: taskSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async ({ prompt, files, context }, ctx) => {
@@ -37,7 +37,7 @@ serveStdio(() => {
 
   server.registerTool('otter_submit', {
     title: 'Submit an Otter task',
-    description: 'Queue a task in Otter2API and return its job ID. Up to 4 independent conversations run in parallel; turns sharing a conversation_key serialize automatically without blocking other agents. Use a stable conversation_key in agent:project format for all turns in a shared project chat, or omit it for an isolated chat. Attach up to 10 absolute local file paths via files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each, 100 MiB total — ideal for screenshots and big diffs). Use a different request_id for each logical task and reuse it only to retry that exact submission. Follow that job with otter_status. A background job can run for up to 15 minutes (up to 7 minutes without visible DOM changes while actively streaming, otherwise 3 minutes) plus a final check.',
+    description: 'Queue a task in Otter2API and return its job ID. Allowed parameters ONLY: prompt, context, conversation_key, files, request_id (do not pass effort or reasoning_effort; max reasoning effort is enforced automatically in the browser extension). Up to 4 independent conversations run in parallel; turns sharing a conversation_key serialize automatically. Use lowercase agent:project for conversation_key. Attach up to 10 absolute local file paths via files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each, 100 MiB total; note Otter enforces ~10 files cumulative per chat across turns — rotate conversation_key with -r2 before exceeding 10). Follow with otter_status.',
     inputSchema: submitSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async (submission, ctx) => {

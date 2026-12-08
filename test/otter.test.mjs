@@ -874,3 +874,164 @@ test('triggerNewChatButton skips session-history dropdown ("New chat") and click
   assert.equal(newChatClicked, true, 'must click enabled real New chat button even with aria-haspopup=false');
   assert.equal(res?.clicked, true);
 });
+
+test('triggerSidebarAiChat returns page_not_loaded vs sidebar_not_found reasons and runInOtter distinguishes upload & Work failure reasons', async () => {
+  // 1. triggerSidebarAiChat: empty document -> page_not_loaded; mounted shell without link -> sidebar_not_found
+  for (const [hasShell, expectedReason] of [[false, 'page_not_loaded'], [true, 'sidebar_not_found']]) {
+    let clock = 0;
+    const ctx = createContext({
+      document: {
+        body: { querySelectorAll: () => [] },
+        querySelector: s => (hasShell && s?.includes('main') ? { querySelectorAll: () => [] } : null),
+        querySelectorAll: () => [],
+      },
+      getComputedStyle: () => ({ visibility: 'visible' }),
+      Date: { now: () => clock },
+      setTimeout: cb => { clock += 5_000; cb(); },
+    });
+    const res = await runInContext(`(${triggerSidebarAiChat.toString()})(25_000, { waitCleanShell: true })`, ctx);
+    assert.deepEqual({ ...res }, { clicked: false, reason: expectedReason });
+  }
+
+  // 2. Partial upload limit: 3 of 5 ready, activeCount=0, Send enabled -> fast-fails with upload_partial_limit well before 90s
+  const makeUploadHarness = (onChange, onAfterClock) => {
+    const attrs = new Map();
+    const documentElement = {
+      hasAttribute: n => attrs.has(n),
+      getAttribute: n => attrs.get(n) ?? null,
+      setAttribute: (n, v) => attrs.set(n, v),
+      removeAttribute: n => attrs.delete(n),
+    };
+    const visible = { getClientRects: () => [1] };
+    class Editor {
+      get value() { return this.text ?? ''; }
+      set value(v) { this.text = v; }
+      getClientRects() { return [1]; }
+      focus() {}
+      dispatchEvent() {}
+    }
+    const editor = new Editor();
+    let submitted = 0;
+    let sendDisabled = false;
+    const workBtn = { ...visible, getAttribute: n => (n === 'aria-label' ? 'Work' : n === 'aria-checked' ? 'true' : null) };
+    const sendBtn = {
+      ...visible,
+      get disabled() { return sendDisabled; },
+      getAttribute: n => (n === 'aria-label' ? 'Send message' : null),
+      click: () => submitted++,
+    };
+    const fileInput = {
+      files: null,
+      dispatchEvent: ev => {
+        if (ev.type === 'change') onChange?.(attrs);
+      },
+    };
+    const mainWork = { querySelector: s => (s?.includes('chat-reconnecting') ? null : editor), querySelectorAll: () => [workBtn, sendBtn] };
+    const doc = { readyState: 'complete', documentElement, querySelector: s => (s?.includes('chat-local-file-input') ? fileInput : mainWork) };
+    class MockFile { constructor(c, n, o) { this.chunks = c; this.name = n; this.type = o?.type; } }
+    class MockDataTransfer { constructor() { this.items = { list: [], add: f => this.items.list.push(f) }; } get files() { return this.items.list; } }
+    let clock = 0;
+    const ctx = createContext({
+      location: new URL('https://otter.ai/otter-chat'),
+      URL, Event, HTMLTextAreaElement: Editor, File: MockFile, DataTransfer: MockDataTransfer,
+      document: doc,
+      atob: b64 => Buffer.from(b64, 'base64').toString('binary'),
+      getComputedStyle: () => ({ visibility: 'visible' }),
+      Date: { now: () => clock },
+      setTimeout: cb => {
+        clock += 3_000;
+        onAfterClock?.(clock, attrs);
+        cb();
+      },
+    });
+    return { ctx, getClock: () => clock, getSubmitted: () => submitted, setSendDisabled: v => { sendDisabled = v; } };
+  };
+
+  // 2a. Expect 5 files, Otter drops 2 and reports only 3 ready -> fails around 15-18s with upload_partial_limit
+  const hPartial = makeUploadHarness(attrs => {
+    attrs.set('data-otter2api-uploads', JSON.stringify([
+      { id: '1', status: 'ready' },
+      { id: '2', status: 'ready' },
+      { id: '3', status: 'ready' },
+    ]));
+  });
+  for (let i = 0; i < 5; i++) {
+    runInContext(`(${stageFileChunk.toString()})('up-partial', ${i}, 'img${i}.png', 'image/png', '${Buffer.from('P').toString('base64')}', true, true)`, hPartial.ctx);
+  }
+  const partialRes = await runInContext(`(${runInOtter.toString()})('Partial test', 300_000, null, 'up-partial', { expectFiles: 5 })`, hPartial.ctx);
+  assert.deepEqual({ ...partialRes }, { code: 'otter_upload_failed', reason: 'upload_partial_limit' });
+  assert.ok(hPartial.getClock() < 25_000, `expected fast-fail <25s, took ${hPartial.getClock()}ms`);
+  assert.equal(hPartial.getSubmitted(), 0);
+
+  // 2b. Expect 5 files, 3 ready + 2 still processing at 18s -> MUST NOT fail early, submits once ready at 24s
+  const hActive = makeUploadHarness(
+    attrs => {
+      attrs.set('data-otter2api-uploads', JSON.stringify([
+        { id: '1', status: 'ready' },
+        { id: '2', status: 'ready' },
+        { id: '3', status: 'ready' },
+        { id: '4', status: 'processing' },
+      ]));
+    },
+    (clock, attrs) => {
+      if (clock === 24_000) {
+        attrs.set('data-otter2api-uploads', JSON.stringify([
+          { id: '1', status: 'ready' },
+          { id: '2', status: 'ready' },
+          { id: '3', status: 'ready' },
+          { id: '4', status: 'ready' },
+          { id: '5', status: 'ready' },
+        ]));
+      }
+    },
+  );
+  for (let i = 0; i < 5; i++) {
+    runInContext(`(${stageFileChunk.toString()})('up-active', ${i}, 'img${i}.png', 'image/png', '${Buffer.from('P').toString('base64')}', true, true)`, hActive.ctx);
+  }
+  const activeRes = await runInContext(`(${runInOtter.toString()})('Still processing test', 300_000, null, 'up-active', { expectFiles: 5 })`, hActive.ctx);
+  assert.equal(activeRes.submitted, true);
+  assert.equal(hActive.getSubmitted(), 1);
+
+  // 2c. 0 tracked uploads for 12s -> upload_not_started; error status -> upload_rejected_by_otter
+  const hEmpty = makeUploadHarness(() => {});
+  runInContext(`(${stageFileChunk.toString()})('up-empty', 0, 'a.png', 'image/png', '${Buffer.from('P').toString('base64')}', true, true)`, hEmpty.ctx);
+  assert.deepEqual(
+    { ...await runInContext(`(${runInOtter.toString()})('No upload started', 300_000, null, 'up-empty', { expectFiles: 1 })`, hEmpty.ctx) },
+    { code: 'otter_upload_failed', reason: 'upload_not_started' },
+  );
+
+  const hRej = makeUploadHarness(attrs => {
+    attrs.set('data-otter2api-uploads', JSON.stringify([{ id: '1', status: 'error' }]));
+  });
+  runInContext(`(${stageFileChunk.toString()})('up-rej', 0, 'a.png', 'image/png', '${Buffer.from('P').toString('base64')}', true, true)`, hRej.ctx);
+  assert.deepEqual(
+    { ...await runInContext(`(${runInOtter.toString()})('Rejected upload', 300_000, null, 'up-rej', { expectFiles: 1 })`, hRej.ctx) },
+    { code: 'otter_upload_failed', reason: 'upload_rejected_by_otter' },
+  );
+
+  // 3. Work toggle unavailable carries reason: 'work_toggle_unavailable'
+  const visible = { getClientRects: () => [1] };
+  class Editor {
+    get value() { return this.text ?? ''; }
+    set value(v) { this.text = v; }
+    getClientRects() { return [1]; }
+    focus() {}
+    dispatchEvent() {}
+  }
+  const editor = new Editor();
+  const chatBtn = { ...visible, getAttribute: n => (n === 'aria-label' ? 'Chat' : n === 'aria-checked' ? 'true' : null) };
+  const mainNoWork = { querySelector: () => editor, querySelectorAll: () => [chatBtn] };
+  let wClock = 0;
+  const ctxNoWork = createContext({
+    location: new URL('https://otter.ai/otter-chat'),
+    URL, Event, HTMLTextAreaElement: Editor,
+    document: { readyState: 'complete', querySelector: () => mainNoWork },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    Date: { now: () => wClock },
+    setTimeout: cb => { wClock += 5_000; cb(); },
+  });
+  assert.deepEqual(
+    { ...await runInContext(`(${runInOtter.toString()})('No work toggle', 30_000, null, 'no-work')`, ctxNoWork) },
+    { code: 'otter_work_unavailable', reason: 'work_toggle_unavailable' },
+  );
+});

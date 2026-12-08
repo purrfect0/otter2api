@@ -777,4 +777,36 @@ test('maps otter_network_error and allowlisted diagnostic reasons into actionabl
   assert.equal(mismatchedReason.error.code, 'otter_login');
   assert.ok(!mismatchedReason.error.message.includes('Chrome showed an error page'));
   assert.ok(netFailed.error.message.length <= 500 && uiFailed.error.message.length <= 500);
+
+  for (const [packet, expectedMatch] of [
+    [{ code: 'otter_work_unavailable', reason: 'sidebar_not_found' }, /AI Chat sidebar/i],
+    [{ code: 'otter_work_unavailable', reason: 'classic_shell_persisted' }, /classic chat shell/i],
+    [{ code: 'otter_work_unavailable', reason: 'work_toggle_unavailable' }, /Work mode toggle/i],
+    [{ code: 'otter_work_unavailable', reason: 'recovery_budget_exhausted' }, /recovery time budget/i],
+    [{ code: 'otter_work_unavailable', reason: 'new_chat_nav_failed' }, /clean Work chat/i],
+    [{ code: 'otter_unavailable', reason: 'page_not_loaded' }, /did not finish rendering/i],
+    [{ code: 'otter_unavailable', reason: 'seed_tab_timeout' }, /seed chat tab timed out/i],
+    [{ code: 'otter_upload_failed', reason: 'upload_partial_limit' }, /10-file/i],
+    [{ code: 'otter_upload_failed', reason: 'upload_not_started' }, /did not start/i],
+    [{ code: 'otter_upload_failed', reason: 'upload_rejected_by_otter' }, /rejected/i],
+    [{ code: 'otter_upload_failed', reason: 'upload_timeout' }, /timed out/i],
+    [{ code: 'otter_upload_failed', reason: 'upload_staging_incomplete' }, /staging did not finish/i],
+  ]) {
+    const res = await runCase(`Check ${packet.code}:${packet.reason}`, packet);
+    assert.equal(res.error.code, packet.code);
+    assert.match(res.error.message, expectedMatch);
+    assert.ok(res.error.message.length <= 500);
+  }
+
+  const crossCodeMismatch = await runCase('Check cross-code upload mismatch.', { code: 'otter_work_unavailable', reason: 'upload_partial_limit' });
+  assert.equal(crossCodeMismatch.error.code, 'otter_work_unavailable');
+  assert.ok(!crossCodeMismatch.error.message.includes('10-file'));
+
+  for (const extraField of [{ effort: 'max' }, { reasoning_effort: 'max' }]) {
+    const rejected = await gateway.submit({ prompt: 'Hi', ...extraField });
+    assert.equal(rejected.status, 400);
+    const body = await rejected.json();
+    assert.equal(body.error?.code, 'invalid_request');
+    assert.match(body.error?.message, /Do not pass effort or reasoning_effort/i);
+  }
 });
