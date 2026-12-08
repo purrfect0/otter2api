@@ -81,7 +81,7 @@ test('evicts oldest terminal records at maxStored instead of throwing queue_full
   assert.equal(jobs.storedCount(), 4);
   await assert.rejects(
     () => Promise.resolve().then(() => jobs.status(ids[0], 0, new AbortController().signal)),
-    error => error.code === 'job_not_found',
+    error => error.code === 'job_not_found' && /exact job_id/i.test(error.message),
   );
   assert.equal((await jobs.status(ids[3], 0, new AbortController().signal)).status, 'failed');
 
@@ -115,9 +115,11 @@ test('serializes turns per conversation_key while dispatching other agents in fa
   const a2Queued = await jobs.status(a2.job_id, 0, new AbortController().signal);
   const b1Queued = await jobs.status(b1.job_id, 0, new AbortController().signal);
   assert.equal(a2Queued.blocked_by_conversation, true);
+  assert.equal(a2Queued.blocking_job_id, a1.job_id);
   assert.equal(a2Queued.running_jobs, 1);
   assert.equal(b1Queued.queue_position, 1);
   assert.equal(b1Queued.blocked_by_conversation, undefined);
+  assert.equal(b1Queued.blocking_job_id, undefined);
 
   const run2 = jobs.takeNext();
   assert.equal(run2.job_id, b1.job_id);

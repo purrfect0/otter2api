@@ -987,6 +987,8 @@ test('worker detects login redirects in waitTabPath, keeps badSeeds clean on tra
   let nextTabId = 0;
   let socket;
   let scenario = 'login_otter';
+  let oauthHopsRemaining = 0;
+  let releasePendingSidebar = null;
   const ignored = { addListener() {} };
 
   t.mock.method(globalThis, 'setInterval', () => undefined);
@@ -1009,6 +1011,10 @@ test('worker detects login redirects in waitTabPath, keeps badSeeds clean on tra
       get: async id => {
         const openedUrl = currentTabUrls.get(id);
         if (openedUrl === 'https://otter.ai/otter-chat') return { id, status: 'complete', url: openedUrl };
+        if (scenario === 'oauth_hop' && oauthHopsRemaining > 0) {
+          oauthHopsRemaining--;
+          return { id, status: 'complete', url: 'https://otter.ai/oauth/callback' };
+        }
         if (scenario === 'login_otter') return { id, status: 'complete', url: 'https://otter.ai/signin' };
         if (scenario === 'login_google') return { id, status: 'complete', url: 'https://accounts.google.com/o/oauth2/auth' };
         return { id, status: 'complete', url: openedUrl };
@@ -1020,7 +1026,7 @@ test('worker detects login redirects in waitTabPath, keeps badSeeds clean on tra
       executeScript: async ({ func, target }) => {
         const openedUrl = currentTabUrls.get(target.tabId);
         if (func.name === 'runInOtter') {
-          if (openedUrl === 'https://otter.ai/otter-chat' && scenario !== 'recovered') {
+          if (openedUrl === 'https://otter.ai/otter-chat' && scenario !== 'recovered' && scenario !== 'oauth_hop') {
             return [{ result: { code: 'otter_classic_shell' } }];
           }
           return [{ result: { submitted: true } }];
@@ -1028,7 +1034,10 @@ test('worker detects login redirects in waitTabPath, keeps badSeeds clean on tra
         if (func.name === 'triggerSidebarAiChat') {
           if (scenario === 'transient_not_loaded') return [{ result: { clicked: false, reason: 'page_not_loaded' } }];
           if (scenario === 'sidebar_missing') return [{ result: { clicked: false, reason: 'sidebar_not_found' } }];
-          if (scenario === 'recovered') {
+          if (scenario === 'cancel_during_fastrec') {
+            return new Promise(resolve => { releasePendingSidebar = () => resolve([{ result: { clicked: false } }]); });
+          }
+          if (scenario === 'recovered' || scenario === 'oauth_hop') {
             currentTabUrls.set(target.tabId, 'https://otter.ai/otter-chat');
             return [{ result: { clicked: true } }];
           }
@@ -1052,10 +1061,12 @@ test('worker detects login redirects in waitTabPath, keeps badSeeds clean on tra
   const runPrompt = async (id, waitType = 'error') => {
     const start = outbound.length;
     socket.receive({ type: 'run', mode: 'work', id, prompt: `Job ${id}`, seed_thread_url: seedThread, timeout_ms: 285_000 });
-    for (let i = 0; i < 80; i++) {
+    const deadline = Date.now() + 3_000;
+    for (let i = 0; Date.now() < deadline; i++) {
       const msg = outbound.slice(start).find(m => m.id === id && m.type === waitType);
       if (msg) return { reply: msg, events: outbound.slice(start).filter(m => m.id === id) };
-      await setImmediate();
+      if (i < 25) await setImmediate();
+      else await new Promise(r => setTimeout(r, 20));
     }
     assert.fail(`Timed out waiting for ${id}`);
   };
@@ -1079,6 +1090,28 @@ test('worker detects login redirects in waitTabPath, keeps badSeeds clean on tra
   const okRun = await runPrompt('rec-now-ok', 'result');
   assert.equal(okRun.reply.text, 'Recovered answer');
   assert.ok(opened.slice(openedBeforeOk).some(o => o.url === seedThread), 'seedThread must NOT be marked bad on page_not_loaded');
+
+  // 3b. Transient /oauth/callback hop on otter.ai does NOT false-trigger otter_login
+  scenario = 'oauth_hop';
+  oauthHopsRemaining = 1;
+  const oauthRun = await runPrompt('rec-oauth-ok', 'result');
+  assert.equal(oauthRun.reply.text, 'Recovered answer');
+
+  // 3c. Cancelling mid-fastRec does NOT mark healthy seedThread as bad in badSeeds
+  scenario = 'cancel_during_fastrec';
+  socket.receive({ type: 'run', mode: 'work', id: 'rec-cancel-fast', prompt: 'Cancel mid fast', seed_thread_url: seedThread, timeout_ms: 285_000 });
+  for (let i = 0; i < 40 && !releasePendingSidebar; i++) await setImmediate();
+  assert.ok(releasePendingSidebar, 'expected pending fast-seed sidebar recovery');
+  socket.receive({ type: 'cancel', id: 'rec-cancel-fast' });
+  releasePendingSidebar();
+  releasePendingSidebar = null;
+  for (let i = 0; i < 10; i++) await setImmediate();
+
+  scenario = 'recovered';
+  const openedAfterCancel = opened.length;
+  const afterCancelRun = await runPrompt('rec-after-cancel-fast', 'result');
+  assert.equal(afterCancelRun.reply.text, 'Recovered answer');
+  assert.equal(opened.slice(openedAfterCancel)[0]?.url, seedThread, 'cancelling fastRec must NOT poison seedThread or force /otter-chat first');
 
   // 4. Non-transient sidebar_not_found -> otter_work_unavailable with reason sidebar_not_found
   scenario = 'sidebar_missing';

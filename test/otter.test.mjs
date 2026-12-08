@@ -963,6 +963,18 @@ test('triggerSidebarAiChat returns page_not_loaded vs sidebar_not_found reasons 
   assert.ok(hPartial.getClock() < 25_000, `expected fast-fail <25s, took ${hPartial.getClock()}ms`);
   assert.equal(hPartial.getSubmitted(), 0);
 
+  // 2a-bis. Expect 9 files, Otter accepts only 1 ready file while Send stays DISABLED -> must NOT fast-fail as upload_partial_limit prematurely
+  const hPartialDisabled = makeUploadHarness(attrs => {
+    attrs.set('data-otter2api-uploads', JSON.stringify([{ id: '1', status: 'ready' }]));
+  });
+  hPartialDisabled.setSendDisabled(true);
+  for (let i = 0; i < 9; i++) {
+    runInContext(`(${stageFileChunk.toString()})('up-partial-disabled', ${i}, 'b${i}.png', 'image/png', '${Buffer.from('P').toString('base64')}', true, true)`, hPartialDisabled.ctx);
+  }
+  const partialDisabledRes = await runInContext(`(${runInOtter.toString()})('Partial disabled Send test', 300_000, null, 'up-partial-disabled', { expectFiles: 9 })`, hPartialDisabled.ctx);
+  assert.deepEqual({ ...partialDisabledRes }, { code: 'otter_upload_failed', reason: 'upload_timeout' });
+  assert.equal(hPartialDisabled.getSubmitted(), 0);
+
   // 2b. Expect 5 files, 3 ready + 2 still processing at 18s -> MUST NOT fail early, submits once ready at 24s
   const hActive = makeUploadHarness(
     attrs => {

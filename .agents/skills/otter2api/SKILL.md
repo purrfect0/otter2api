@@ -36,7 +36,7 @@ Otter видит `prompt`, `context` и локально прикреплённ�
 | Инструмент | Назначение и ключевые аргументы |
 | --- | --- |
 | `otter_submit` | **Основной инструмент** для ревью, планов, дизайн-аудита и идей. Строгий набор параметров (`additionalProperties: false`): обязательно `prompt`; дополнительно `conversation_key`, `request_id`, `files` (до 10 локальных файлов: `PNG`, `JPG`, `JPEG`, `WEBP`, `PDF`, `DOCX`, `PPTX`, `XLSX`, `CSV`, `TXT`, `MD`; до 25 MiB на файл, 100 MiB суммарно; уникальные имена файлов), `context`. **Не передавай `effort` или `reasoning_effort`** — режим `max` жёстко фиксируется расширением автоматически. Возвращает `job_id` (и `queue_position`). |
-| `otter_status` | Опрос того же `job_id`. Передавай `wait_ms: 25000` (до 25 с за вызов). Возвращает `status`, `queue_position`/`blocked_by_conversation` (при `queued`), `submitted`, `query_message_uuid`, `phase`, `last_progress_at`, `otter_thread_url` и `result.answer` при `ready_for_review`. |
+| `otter_status` | Опрос того же `job_id`. Передавай `wait_ms: 25000` (до 25 с за вызов). Возвращает `status`, `queue_position`/`blocked_by_conversation`/`blocking_job_id` (при `queued`), `submitted`, `query_message_uuid`, `phase`, `last_progress_at`, `otter_thread_url` и `result.answer` при `ready_for_review`. |
 | `otter_fetch_thread` | Чтение ответа существующего чата **без отправки нового сообщения** и без блокировки текущей генерацией. Передавай **только один параметр**: `job_id` или `thread_uuid` (параметр `scope` передавать нельзя — поле `scope: "matched_job_turn"` / `"latest_in_thread"` возвращается только в ответе). При несостоявшейся отправке вернёт `otter_not_submitted`. |
 | `otter_ask` | Только для коротких синхронных вопросов в изолированном чате (поддерживает `files`, без `conversation_key`, таймаут шлюза 240 с). |
 
@@ -97,6 +97,7 @@ Turn 1 task: <конкретная задача>
 - **`browser_upgrade_required`:** перезагрузи расширение в `chrome://extensions` или перезапусти `Start-Headless.cmd`.
 - **`otter_upload_failed`:** при причине про 10-файловый лимит или частичной загрузке суммарное число вложений в чате превысило лимит ~10 файлов — ротируй `conversation_key` на `-r2` и повтори отправку; также проверь уникальность имён файлов (basename) и размер.
 - **`otter_work_unavailable`:** проверь причину в тексте ошибки (отсутствует кнопка `AI Chat` в сайдбаре, остался классический shell или нет переключателя `Work`). Войди заново или проверь доступность Otter Work в браузерном профиле.
+- **`job_not_found` при `otter_status`:** проверь точный `job_id` без опечаток (именно тот, что вернул `otter_submit`); если повторный запуск по тому же `conversation_key` вернул `blocked_by_conversation: true`, опроси указанный `blocking_job_id`.
 - **`invalid_request` при `otter_submit`:** проверь lowercase-формат `conversation_key`, валидность аргументов/путей `files`, отсутствие `effort`/`reasoning_effort` и удалённых в v0.7.0 полей `google_docs`/`drive_files` (при наличии устаревшей копии `.agents/skills/otter2api/SKILL.md` в проекте обнови её).
 - **`otter_prompt_too_long`:** перенеси длинный diff/лог в локальный `.md`/`.txt` файл и передай его через `files`.
 - **Нет нового параметра `files` в схеме MCP:** переподключи `otter2api` в настройках MCP или начни новый чат.

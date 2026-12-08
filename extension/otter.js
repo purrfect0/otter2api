@@ -378,7 +378,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
         } else {
           sendEnabledSince = 0;
         }
-        if (tracked && tracked.length > 0 && tracked.length < expectFiles && activeCount === 0 && !hasUnknown && canSend) {
+        if (canSend && tracked && tracked.length > 0 && tracked.length < expectFiles && activeCount === 0 && !hasUnknown) {
           partialIdleSince ||= nowMs;
           if (nowMs - partialIdleSince >= 15_000) {
             uploadOutcome = { code: 'otter_upload_failed', reason: 'upload_partial_limit' };

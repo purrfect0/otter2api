@@ -62,6 +62,16 @@ const ALLOWED_REASONS = new Set([
   'upload_partial_limit',
   'upload_timeout',
 ]);
+const RECOVERY_REASONS = new Set([
+  'page_not_loaded',
+  'seed_tab_timeout',
+  'recovery_budget_exhausted',
+  'sidebar_not_found',
+  'new_chat_nav_failed',
+  'classic_shell_persisted',
+  'work_toggle_unavailable',
+]);
+const OTTER_LOGIN_PATH = /^\/(?:login|signin|sign-in|signup|logout)(?:\/|$)/i;
 const NET_ERROR_RE = /\bnet::ERR_[A-Z0-9_]+\b|\bERR_(?:PROXY_[A-Z0-9_]+|TUNNEL_CONNECTION_FAILED|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|NETWORK_CHANGED|CONNECTION_[A-Z0-9_]+|ADDRESS_UNREACHABLE|TIMED_OUT)\b/;
 const sanitizeReason = reason => (typeof reason === 'string' && ALLOWED_REASONS.has(reason) ? reason : null);
 
@@ -271,7 +281,9 @@ function isLoginRedirectUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) return false;
   let parsed;
   try { parsed = new URL(rawUrl); } catch { return false; }
-  if (parsed.hostname === 'otter.ai') return /(?:login|sign.?in|auth)/i.test(parsed.pathname);
+  if (parsed.hostname === 'otter.ai' || parsed.hostname === 'www.otter.ai') {
+    return OTTER_LOGIN_PATH.test(parsed.pathname);
+  }
   return /^(?:accounts\.google\.com|login\.microsoftonline\.com|[\w-]+\.okta\.com|[\w-]+\.auth0\.com)$/i.test(parsed.hostname) ||
     /^\/(?:login|signin|sign-in|auth|oauth|sso)(?:\/|$)/i.test(parsed.pathname);
 }
@@ -284,12 +296,12 @@ async function waitTabPath(job, predicate, timeoutMs = 15_000) {
       if (tab.status === 'complete' && tab.url?.startsWith('chrome-error://')) {
         return { networkError: true };
       }
+      if (tab.status === 'complete' && isLoginRedirectUrl(tab.url)) {
+        return { loginError: true };
+      }
       if (tab.url?.startsWith('https://otter.ai/')) {
         const url = new URL(tab.url);
-        if (/(?:login|sign.?in|auth)/i.test(url.pathname)) return { loginError: true };
         if (predicate(tab, url)) return tab;
-      } else if (tab.status === 'complete' && isLoginRedirectUrl(tab.url)) {
-        return { loginError: true };
       }
     }
     await new Promise(resolve => setTimeout(resolve, 200));
@@ -376,7 +388,7 @@ async function recoverClassicShell(job, inject, seedUrl = HOME, recoveryDeadline
   let chatTab = await waitTabPath(
     boundedJob,
     (_, url) => url.pathname === '/otter-chat' && (isHome || !url.searchParams.has('threadUUID')),
-    isHome ? 15_000 : 4_000,
+    isHome ? 15_000 : 5_500,
   );
   if (chatTab?.networkError) return { ok: false, error: 'otter_network_error', reason: 'chrome_error_page' };
   if (chatTab?.loginError) return { ok: false, error: 'otter_login' };
@@ -492,15 +504,18 @@ async function execute(socket, message) {
         const recordFailure = rec => {
           anyRecoveryAttempt = true;
           if (!rec?.transient) allTransientLoad = false;
-          if (rec?.reason) lastFailReason = sanitizeReason(rec.reason) ?? lastFailReason;
+          const r = sanitizeReason(rec?.reason);
+          if (r && RECOVERY_REASONS.has(r)) lastFailReason = r;
         };
+        const shouldPoisonSeed = r => !['dirty_new_chat_dom', 'page_changed_during_upload'].includes(r?.reason);
         if (!requestedThread && directChatClassic) {
           const fastSeed = await discoverWorkThread(seedThreadUrl);
           if (job.cancelled) return { cancelled: true };
           if (fastSeed) {
             fastTried = true;
             report('preparing_message');
-            const fastRec = await recoverClassicShell(job, inject, fastSeed, recoveryDeadline);
+            const fastDeadline = Math.min(recoveryDeadline, Date.now() + 35_000);
+            const fastRec = await recoverClassicShell(job, inject, fastSeed, fastDeadline);
             if (fastRec?.error) return { error: fastRec.error, reason: fastRec.reason };
             if (fastRec?.ok) {
               if (job.cancelled) return { cancelled: true };
@@ -521,8 +536,9 @@ async function execute(socket, message) {
                 reason: sanitizeReason(fastRes?.reason) ?? (fastRes?.code === 'otter_classic_shell' ? 'classic_shell_persisted' : null),
                 transient: false,
               });
-              markBadSeed(fastSeed);
+              if (shouldPoisonSeed(fastRes)) markBadSeed(fastSeed);
             } else {
+              if (job.cancelled) return { cancelled: true };
               recordFailure(fastRec);
               if (!fastRec?.transient) markBadSeed(fastSeed);
             }
@@ -557,7 +573,8 @@ async function execute(socket, message) {
           if (job.cancelled) return { cancelled: true };
           if (workSeed) {
             report('preparing_message');
-            const workRec = await recoverClassicShell(job, inject, workSeed, recoveryDeadline);
+            const workDeadline = Math.min(recoveryDeadline, Date.now() + Math.max(25_000, Math.floor((recoveryDeadline - Date.now()) / 2)));
+            const workRec = await recoverClassicShell(job, inject, workSeed, workDeadline);
             if (workRec?.error) return { error: workRec.error, reason: workRec.reason };
             if (workRec?.ok) {
               if (job.cancelled) return { cancelled: true };
@@ -571,9 +588,10 @@ async function execute(socket, message) {
                   reason: sanitizeReason(res?.reason) ?? (res?.code === 'otter_classic_shell' ? 'classic_shell_persisted' : null),
                   transient: false,
                 });
-                markBadSeed(workSeed);
+                if (shouldPoisonSeed(res)) markBadSeed(workSeed);
               }
             } else {
+              if (job.cancelled) return { cancelled: true };
               recordFailure(workRec);
               if (!workRec?.transient) markBadSeed(workSeed);
             }
@@ -591,7 +609,8 @@ async function execute(socket, message) {
               }
             } else if (!job.cancelled) {
               recordFailure(homeRec);
-              const reason = sanitizeReason(homeRec?.reason ?? lastFailReason);
+              const homeReason = sanitizeReason(homeRec?.reason);
+              const reason = (homeReason && RECOVERY_REASONS.has(homeReason) ? homeReason : null) ?? lastFailReason;
               if (anyRecoveryAttempt && allTransientLoad) {
                 return { error: 'otter_unavailable', reason: reason ?? 'page_not_loaded' };
               }

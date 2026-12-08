@@ -59,9 +59,9 @@ const errorReasons = {
   composer_insert_failed: [['otter_interface'], 'could not insert prompt text into chat input'],
   page_changed_during_upload: [['otter_interface'], 'chat state changed while uploading attachments'],
   send_button_unavailable: [['otter_interface'], 'send button stayed disabled or disappeared'],
-  page_not_loaded: [['otter_unavailable', 'otter_read_lost'], 'Otter UI shell did not finish rendering before timeout'],
-  seed_tab_timeout: [['otter_unavailable'], 'seed chat tab timed out before becoming ready'],
-  recovery_budget_exhausted: [['otter_work_unavailable'], 'recovery time budget expired before reaching Otter Work'],
+  page_not_loaded: [['otter_unavailable', 'otter_work_unavailable', 'otter_read_lost'], 'Otter UI shell did not finish rendering before timeout'],
+  seed_tab_timeout: [['otter_unavailable', 'otter_work_unavailable'], 'seed chat tab timed out before becoming ready'],
+  recovery_budget_exhausted: [['otter_work_unavailable', 'otter_unavailable'], 'recovery time budget expired before reaching Otter Work'],
   sidebar_not_found: [['otter_work_unavailable'], 'AI Chat sidebar button was missing from the loaded page'],
   new_chat_nav_failed: [['otter_work_unavailable'], 'sidebar recovery could not open a clean Work chat tab'],
   classic_shell_persisted: [['otter_work_unavailable'], 'Otter remained in the classic chat shell after recovery'],
@@ -69,8 +69,8 @@ const errorReasons = {
   upload_staging_incomplete: [['otter_upload_failed'], 'file staging did not finish before upload'],
   upload_rejected_by_otter: [['otter_upload_failed'], 'Otter rejected or failed importing an attached file'],
   upload_not_started: [['otter_upload_failed'], 'Otter file upload did not start within 12s'],
-  upload_partial_limit: [['otter_upload_failed'], 'Otter accepted fewer files than attached due to the 10-file cumulative limit per chat — rotate conversation_key (-r2) for fresh chats'],
-  upload_timeout: [['otter_upload_failed'], 'file upload timed out before Otter finished processing'],
+  upload_partial_limit: [['otter_upload_failed'], 'Otter accepted fewer files than attached (often the ~10-file cumulative limit per chat — rotate conversation_key with -r2 and retry)'],
+  upload_timeout: [['otter_upload_failed'], 'file upload timed out before Otter finished processing (if reusing a chat with prior files, rotate conversation_key with -r2)'],
 };
 
 function failure(code, reason) {

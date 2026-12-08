@@ -50,7 +50,7 @@ serveStdio(() => {
 
   server.registerTool('otter_status', {
     title: 'Check an Otter task',
-    description: 'Return job state, queue_position/blocked_by_conversation while queued, observed phase, last_progress_at, and result when available. While queued or running, keep checking the same job_id. Use wait_ms up to 25000 per call. After timeout, call otter_fetch_thread to inspect the latest answer in the associated chat before submitting again.',
+    description: 'Return job state, queue_position/blocked_by_conversation/blocking_job_id while queued (when blocked_by_conversation is true, inspect blocking_job_id before assuming the earlier turn vanished), observed phase, last_progress_at, and result when available. While queued or running, keep checking the same job_id. Use wait_ms up to 25000 per call. After timeout, call otter_fetch_thread to inspect the latest answer in the associated chat before submitting again.',
     inputSchema: statusInputSchema,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ job_id, wait_ms }, ctx) => {

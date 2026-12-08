@@ -195,12 +195,16 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
       if (item.status === 'running') running.push(item);
       else if (item.status === 'queued') queued.push(item);
     }
-    const busyConversations = new Set();
-    const busyThreads = new Set();
+    const busyConversations = new Map();
+    const busyThreads = new Map();
     const runningByLane = new Map();
     for (const item of running) {
-      if (item.conversation_key) busyConversations.add(item.conversation_key);
-      if (item.otter_thread_url) busyThreads.add(item.otter_thread_url);
+      if (item.conversation_key && !busyConversations.has(item.conversation_key)) {
+        busyConversations.set(item.conversation_key, item.job_id);
+      }
+      if (item.otter_thread_url && !busyThreads.has(item.otter_thread_url)) {
+        busyThreads.set(item.otter_thread_url, item.job_id);
+      }
       const lane = laneOf(item);
       runningByLane.set(lane, (runningByLane.get(lane) ?? 0) + 1);
     }
@@ -212,9 +216,10 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
       }
       return threadCache.get(item.conversation_key);
     };
-    const isBlocked = item =>
-      Boolean((item.conversation_key && busyConversations.has(item.conversation_key)) ||
-        (resolvedThread(item) && busyThreads.has(resolvedThread(item))));
+    const blockingJobId = item =>
+      (item.conversation_key ? busyConversations.get(item.conversation_key) : undefined) ??
+      (resolvedThread(item) ? busyThreads.get(resolvedThread(item)) : undefined);
+    const isBlocked = item => Boolean(blockingJobId(item));
 
     const compareFair = (a, b) => {
       const laneA = laneOf(a);
@@ -228,7 +233,7 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
 
     const eligible = queued.filter(item => !isBlocked(item)).sort(compareFair);
     const blocked = queued.filter(item => isBlocked(item)).sort((a, b) => a.order - b.order);
-    return { runningCount: running.length, eligible, blocked, isBlocked, resolvedThread };
+    return { runningCount: running.length, eligible, blocked, isBlocked, blockingJobId, resolvedThread };
   }
 
   function publicStatus(job) {
@@ -237,11 +242,12 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
     const snap = scheduleSnapshot(false);
     const ordered = [...snap.eligible, ...snap.blocked];
     const index = ordered.findIndex(item => item.job_id === job.job_id);
+    const blocker = snap.blockingJobId(job);
     return {
       ...base,
       queue_position: index >= 0 ? index + 1 : 1,
       running_jobs: snap.runningCount,
-      ...(snap.isBlocked(job) ? { blocked_by_conversation: true } : {}),
+      ...(blocker ? { blocked_by_conversation: true, blocking_job_id: blocker } : {}),
     };
   }
 
@@ -279,7 +285,7 @@ export function createJobStore(directory, { now = Date.now, maxPending = MAX_PEN
 
   function get(id) {
     const job = records.get(id);
-    if (!job) throw new GatewayError(404, 'job_not_found', 'The job does not exist or has expired.');
+    if (!job) throw new GatewayError(404, 'job_not_found', 'The job does not exist or has expired. Verify the exact job_id returned by otter_submit.');
     return job;
   }
 
