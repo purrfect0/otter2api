@@ -92,6 +92,7 @@ test('modern workers report progress and read a timed-out chat without dispatchi
   assert.equal(failed.status, 'failed');
   assert.equal(failed.submitted, true);
   assert.equal(failed.phase, 'final_check');
+  assert.match(failed.error.message, /otter_fetch_thread/);
 
   const read = query => fetch(`${gateway.base}/v1/thread?${query}`, { headers: gateway.headers });
   assert.equal((await read(`job_id=${job_id}&thread_uuid=${thread_uuid}`)).status, 400);

@@ -19,7 +19,7 @@ const errors = {
   browser_offline: [503, 'The browser worker is offline. Open Chromium with the Otter2API extension enabled, or start headless mode with Start-Headless.cmd.'],
   browser_busy: [409, 'The browser worker is finishing a previous Otter task.'],
   browser_disconnected: [502, 'The browser disconnected during the run. Check Otter chat history before retrying.'],
-  otter_timeout: [504, 'The gateway did not capture a completed answer before the deadline. Check the original Otter chat before retrying.'],
+  otter_timeout: [504, 'The gateway did not capture a completed answer before the 15-minute deadline. Large text attachments (over ~300 KB per job) often need longer: call otter_fetch_thread with this job_id later instead of resubmitting.'],
   otter_idle_timeout: [504, 'No visible response progress was detected before the inactivity limit and the final check found no completed answer. Read the existing chat before retrying.'],
   otter_unavailable: [503, 'Otter Chat did not finish loading before the message was sent. The task was NOT submitted — safe to retry.'],
   otter_network_error: [503, 'Browser could not reach otter.ai (network, VPN, or system proxy error). Check internet, VPN, or Windows proxy settings and retry. The message was NOT sent.'],

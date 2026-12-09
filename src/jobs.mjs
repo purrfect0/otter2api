@@ -97,7 +97,9 @@ function basePublicStatus(job) {
     ...(job.submitted !== undefined ? { submitted: job.submitted } : {}),
     ...(job.query_message_uuid ? { query_message_uuid: job.query_message_uuid } : {}),
     ...(job.started_ms !== undefined ? { started_at: new Date(job.started_ms).toISOString() } : {}),
-    ...(job.phase ? { phase: job.phase } : {}),
+    ...(job.phase ? (job.status === 'ready_for_review'
+      ? { phase: 'completed', last_observed_phase: job.phase }
+      : { phase: job.phase }) : {}),
     ...(job.last_progress_ms !== undefined ? { last_progress_at: new Date(job.last_progress_ms).toISOString() } : {}),
     ...(url ? { otter_thread_url: url } : {}),
     ...(job.result ? { result: job.result } : {}),

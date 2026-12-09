@@ -100,7 +100,7 @@ codex mcp add otter2api -- "$node" "$server"
 | Инструмент | Когда использовать |
 | --- | --- |
 | `otter_submit` | Поставить задачу в очередь и получить `job_id`. До 4 разных чатов выполняются параллельно; внутри одного `conversation_key` (формат `агент:проект-тема`, например `codex:my-project-auth`) ходы идут строго по очереди, не блокируя другие темы. |
-| `otter_status` | Прочитать тот же `job_id` (пока в очереди — видна позиция `queue_position`, при `ready_for_review` доступны `result.answer` и ссылка на чат). |
+| `otter_status` | Прочитать тот же `job_id` (пока в очереди — видна позиция `queue_position` и `blocking_job_id`, при `ready_for_review` доступны `result.answer`, ссылка на чат и `phase: completed`). |
 | `otter_fetch_thread` | Прочитать ответ в существующем чате (передавать только `job_id` или `thread_uuid`; в ответе возвращается `scope`: `"matched_job_turn"` или `"latest_in_thread"`). Работает параллельно с активной генерацией без ошибки `browser_busy`. Если задание не было отправлено (`otter_not_submitted`), чтение отказывает вместо возврата чужого ответа. |
 | `otter_ask` | Задать короткий синхронный вопрос в отдельном чате. |
 
@@ -123,7 +123,7 @@ codex mcp add otter2api -- "$node" "$server"
 | `otter_network_error` | Браузер не смог достучаться до `otter.ai` (упал VPN, интернет или системный прокси Windows). Проверь сеть/VPN и параметры прокси в Windows и повтори задание. |
 | `otter_thread_generating` / `otter_thread_busy` | Otter ещё генерирует ответ в этом чате. Проверь `otter_fetch_thread` чуть позже вместо повторного `otter_submit`. |
 | `otter_remote_error` | Сам Otter завершил ход с ошибкой (`is_error`). Открой чат по ссылке или отправь задание заново. |
-| `otter_timeout` или `otter_idle_timeout` | Проверь `submitted` в статусе: если `true`, вызови `otter_fetch_thread` по `job_id` перед повторной отправкой. |
+| `otter_timeout` или `otter_idle_timeout` | Проверь `submitted` в статусе: если `true`, вызови `otter_fetch_thread` по `job_id` через несколько минут перед повторной отправкой. Текст больше ~300 КБ в одном задании часто не укладывается в 15 минут — дели дифф на несколько заданий. |
 | `otter_upload_failed` | Уникальные ли имена у файлов (`basename`), не превышен ли кумулятивный лимит **~10 файлов на один чат Otter** (ротируй `conversation_key` на `-r2`) и размер вложений. |
 | `invalid_request` или `otter_prompt_too_long` | Проверь lowercase-формат `conversation_key` (`agent:project`), отсутствие лишних полей (`effort`/`reasoning_effort`) и валидность локальных путей в `files`; длинный текст вынеси в `.md`/`.txt` файл и передай через `files`. |
 

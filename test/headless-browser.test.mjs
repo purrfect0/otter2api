@@ -40,9 +40,9 @@ test('prepareExtension builds separate regular and headless extensions and prese
   const regularManifest = JSON.parse(await readFile(join(regularDir, 'manifest.json'), 'utf8'));
   const headlessManifest = JSON.parse(await readFile(join(headlessDir, 'manifest.json'), 'utf8'));
   assert.equal(regularManifest.key, headlessManifest.key);
-  assert.match(regularManifest.version, /^0\.7\.3\.\d+$/);
-  assert.equal(regularManifest.version_name, '0.7.3');
-  assert.match(headlessManifest.version, /^0\.7\.3\.\d+$/);
+  assert.match(regularManifest.version, /^0\.7\.4\.\d+$/);
+  assert.equal(regularManifest.version_name, '0.7.4');
+  assert.match(headlessManifest.version, /^0\.7\.4\.\d+$/);
   await prepareExtension({ headless: true, runtimeDir });
   const bumpedHeadlessManifest = JSON.parse(await readFile(join(headlessDir, 'manifest.json'), 'utf8'));
   assert.notEqual(bumpedHeadlessManifest.version, headlessManifest.version);

@@ -44,8 +44,12 @@ test('cancelling a status wait leaves the job running for other clients', async 
   const waiting = jobs.status(submitted.job_id, 25000, new AbortController().signal);
   stopped.abort();
   assert.equal((await abandoned).status, 'running');
+  jobs.reportProgress(running.job_id, 'generating');
   jobs.complete(running, { answer: 'Review this.', otter_thread_url: 'https://otter.ai/otter-chat?threadUUID=fcb2e4d3-30c9-41ae-9f87-148f011665dd' });
-  assert.equal((await waiting).status, 'ready_for_review');
+  const done = await waiting;
+  assert.equal(done.status, 'ready_for_review');
+  assert.equal(done.phase, 'completed', 'terminal success must not keep reporting an in-progress phase');
+  assert.equal(done.last_observed_phase, 'generating');
 });
 
 test('evicts oldest terminal records at maxStored instead of throwing queue_full, while preserving active jobs', async t => {
