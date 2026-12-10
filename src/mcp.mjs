@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { fetchThreadSchema, MODEL, statusInputSchema, submitSchema, taskSchema, VERSION } from './contract.mjs';
+import { fetchThreadSchema, statusInputSchema, submitSchema, taskSchema, VERSION } from './contract.mjs';
 import { apiRequest } from './local.mjs';
 
 function errorResult(error) {
@@ -12,24 +12,45 @@ function jobResult(job) {
   return { structuredContent: job, content: [{ type: 'text', text: JSON.stringify(job) }] };
 }
 
+// otter_ask runs through the persistent job queue and waits at most this long, which stays under
+// common MCP tool timeouts (Codex: 125 s). A longer answer is not lost: the job keeps running and
+// the caller continues with otter_status.
+const ASK_WAIT_MS = 100_000;
+
 serveStdio(() => {
   const server = new McpServer({ name: 'otter2api', version: VERSION });
   server.registerTool('otter_ask', {
     title: 'Ask Otter AI',
-    description: 'Delegate a task to the signed-in Otter AI Chat and return its answer. Allowed fields: prompt, files, context (do not pass effort/reasoning_effort; max reasoning effort is enforced automatically). Attach up to 10 local files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each / 100 MiB total).',
+    description: 'Ask the signed-in Otter AI Chat a short question in a new chat and wait up to ~100 s for the answer. Allowed fields: prompt, files, context (do not pass effort/reasoning_effort; max reasoning effort is enforced automatically). Attach up to 10 local files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each / 100 MiB total). Runs through the job queue: if the answer takes longer, the result contains a job_id — continue with otter_status and do NOT ask again. For reviews and multi-turn work prefer otter_submit with conversation_key.',
     inputSchema: taskSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async ({ prompt, files, context }, ctx) => {
     try {
-      const completion = await apiRequest('/v1/chat/completions', {
-        model: MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        files,
-        context,
-      }, ctx.mcpReq.signal);
-      const answer = completion.choices[0].message.content;
-      const url = completion.otter_thread_url;
-      return { content: [{ type: 'text', text: url ? `${answer}\n\nOtter chat: ${url}` : answer }] };
+      const signal = ctx.mcpReq.signal;
+      let job = await apiRequest('/v1/jobs', {
+        prompt,
+        ...(files ? { files } : {}),
+        ...(context ? { context } : {}),
+      }, signal);
+      const deadline = Date.now() + ASK_WAIT_MS;
+      while ((job.status === 'queued' || job.status === 'running') && deadline - Date.now() > 1_000) {
+        job = await apiRequest(`/v1/jobs/${job.job_id}`, undefined, signal, { wait_ms: Math.min(25_000, deadline - Date.now()) });
+      }
+      if (job.status === 'ready_for_review') {
+        const url = job.result.otter_thread_url;
+        return { content: [{ type: 'text', text: url ? `${job.result.answer}\n\nOtter chat: ${url}` : job.result.answer }] };
+      }
+      if (job.status === 'failed') {
+        return errorResult({ code: job.error.code, message: `${job.error.message} (job_id ${job.job_id}; next_action: ${job.next_action})` });
+      }
+      return {
+        structuredContent: job,
+        content: [{
+          type: 'text',
+          text: `Otter is still working on this question (status ${job.status}${job.phase ? `, phase ${job.phase}` : ''}). ` +
+            `job_id: ${job.job_id}. Continue with otter_status for this job_id; do not ask again.`,
+        }],
+      };
     } catch (error) {
       return errorResult(error);
     }
