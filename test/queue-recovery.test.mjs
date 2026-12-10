@@ -325,6 +325,46 @@ test('a record from a newer version keeps its request_id as a terminal outcome',
   assert.ok(jobs.submit({ prompt: 'New' }).job.queue_position >= 1);
 });
 
+test('POST /v1/jobs/:id/cancel cancels queued and recovering jobs and releases the lane', async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-cancel-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const api = await startGateway(t, { jobsDir, recoveryTickMs: 500 });
+  const browser = await api.connect();
+  const key = 'codex:cancel-lane';
+  const first = await api.submit({ prompt: 'Turn 1', conversation_key: key });
+  const second = await api.submit({ prompt: 'Turn 2', conversation_key: key });
+  const run = await browser.next('run');
+  browser.send({ type: 'submitted', id: run.id, query_message_uuid: queryUuid });
+  browser.send({ type: 'thread', id: run.id, thread_url: urlA });
+  await waitFor(async () => (await api.status(first.job_id)).otter_thread_url === urlA);
+  browser.send({ type: 'error', id: run.id, code: 'otter_timeout' });
+  await waitFor(async () => (await api.status(first.job_id)).phase === 'recovering');
+
+  // Cancel the queued follower first, then cancel the recovering head.
+  const c2 = await fetch(`${api.base}/v1/jobs/${second.job_id}/cancel`, {
+    method: 'POST', headers: { Authorization: `Bearer ${apiToken}` },
+  });
+  assert.equal(c2.status, 200);
+  const b2 = await c2.json();
+  assert.equal(b2.status, 'failed');
+  assert.equal(b2.submitted, false);
+  assert.equal(b2.next_action, 'resubmit_safe');
+
+  const c1 = await fetch(`${api.base}/v1/jobs/${first.job_id}/cancel`, {
+    method: 'POST', headers: { Authorization: `Bearer ${apiToken}` },
+  });
+  assert.equal(c1.status, 200);
+  const b1 = await c1.json();
+  assert.equal(b1.status, 'failed');
+  assert.equal(b1.error.code, 'client_cancelled');
+  assert.equal(b1.next_action, 'fetch_thread');
+
+  const again = await fetch(`${api.base}/v1/jobs/${first.job_id}/cancel`, {
+    method: 'POST', headers: { Authorization: `Bearer ${apiToken}` },
+  });
+  assert.equal(again.status, 409);
+});
+
 test('an uncertain failure holds the next turn of its conversation for two minutes', async t => {
   const { jobs, clock } = clockStore(t);
   const key = 'codex:hold';

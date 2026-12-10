@@ -824,6 +824,14 @@ export function createGateway({
           answer: result.content,
         });
       }
+      if (req.method === 'POST' && req.url?.startsWith('/v1/jobs/') && req.url.endsWith('/cancel')) {
+        const rawId = req.url.slice('/v1/jobs/'.length, -'/cancel'.length);
+        const input = statusInputSchema.safeParse({ job_id: rawId, wait_ms: 0 });
+        if (!input.success) throw new GatewayError(400, 'invalid_request', 'Provide a valid job ID.');
+        const cancelled = await useStore(store => store.cancel(input.data.job_id));
+        pump();
+        return json(res, 200, cancelled);
+      }
       if (req.method === 'GET' && req.url?.startsWith('/v1/jobs/')) {
         const url = new URL(req.url, `http://${LOOPBACK}`);
         const waitMs = url.searchParams.get('wait_ms');

@@ -657,6 +657,26 @@ export function createJobStore(directory, {
       if (job.phase === phase) records.set(id, updated);
       else persist(updated);
     },
+    cancel(id) {
+      maintain();
+      const job = get(id);
+      if (job.status === 'ready_for_review' || job.status === 'failed') {
+        throw new GatewayError(409, 'job_finished', 'This job has already finished.');
+      }
+      if (job.status === 'running') {
+        throw new GatewayError(409, 'job_running', 'This job is currently running in the browser and cannot be cancelled from the queue.');
+      }
+      const queued = job.status === 'queued';
+      const message = queued
+        ? 'Cancelled in the queue before sending.'
+        : 'Automatic recovery was cancelled by the client. Check the Otter chat for the answer.';
+      finish(job, {
+        ...(queued ? { submitted: false } : {}),
+        status: 'failed',
+        error: cleanError({ code: 'client_cancelled', message, ...(queued ? { sent: false } : {}) }),
+      });
+      return publicStatus(get(id));
+    },
     complete(job, result) {
       const current = get(job.job_id);
       const solved = result?.otter_thread_url ?? current.otter_thread_url;
