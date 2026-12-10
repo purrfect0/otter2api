@@ -298,6 +298,7 @@ export function createGateway({
           }
           const outcome = jobs.settleFailure(next.job_id, {
             code: detail.code, message: detail.message, ...(detail.reason ? { reason: detail.reason } : {}),
+            ...(detail.sent === false ? { sent: false } : {}),
           }, { recover: recoveryCapable, ...(requeueMs ? { requeueMs } : {}) });
           if (breaker.probeJob === next.job_id && outcome !== 'requeued') breaker.probeJob = undefined;
           if (outcome === 'recovering') {
@@ -633,7 +634,12 @@ export function createGateway({
           const url = threadUrl(msg.thread_url);
           if (url) activeJob.linkThread(url);
         }
-        if (msg.type === 'error') activeJob.finish(failure(msg.code, msg.reason));
+        if (msg.type === 'error') {
+          const error = failure(msg.code, msg.reason);
+          // Only the browser can prove that Send was never clicked.
+          if (msg.sent === false) error.sent = false;
+          activeJob.finish(error);
+        }
         if (msg.type === 'result') {
           const content = typeof msg.text === 'string' ? msg.text.trim() : '';
           const url = threadUrl(msg.thread_url);

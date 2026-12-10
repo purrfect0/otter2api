@@ -192,7 +192,7 @@ for (const active of [false, true]) test(`the worker owns its chat and creates t
 
   socket.receive({ type: 'run', mode: 'work', id: 'empty-redirect', prompt: 'Follow up.', timeout_ms: 285_000, thread_url: url });
   await setImmediate();
-  assert.deepEqual(outbound.at(-1), { type: 'error', id: 'empty-redirect', code: 'otter_thread_empty' });
+  assert.deepEqual(outbound.at(-1), { type: 'error', id: 'empty-redirect', code: 'otter_thread_empty', sent: false });
   assert.equal(injections, 5, 'do not inject the prompt into an empty redirect destination');
   assert.deepEqual(removed, active ? [1, 2, 3, 4, 5] : [2, 4, 5]);
   assert.deepEqual(opened.map(tab => tab.active), Array(5).fill(active));
@@ -263,7 +263,7 @@ test('worker executes up to 4 parallel jobs across separate tabs and rejects a 5
 
   socket.receive({ type: 'run', mode: 'work', id: 'job-5', prompt: 'Prompt 5', timeout_ms: 285_000 });
   await setImmediate();
-  assert.deepEqual(outbound.find(m => m.id === 'job-5'), { type: 'error', id: 'job-5', code: 'browser_busy' });
+  assert.deepEqual(outbound.find(m => m.id === 'job-5'), { type: 'error', id: 'job-5', code: 'browser_busy', sent: false });
 
   const thread2 = 'https://otter.ai/otter-chat?threadUUID=22222222-2222-4222-8222-222222222222';
   updated(2, { url: thread2 });
@@ -737,7 +737,7 @@ test('worker classifies Chrome error pages, proxy/network errors, login redirect
 
   // 1. tab.url is chrome-error://chromewebdata/
   const errChromeUrl = await runCase('c-url', 'chrome-error://chromewebdata/', async () => [{ result: { submitted: true } }]);
-  assert.deepEqual(errChromeUrl, { type: 'error', id: 'c-url', code: 'otter_network_error', reason: 'chrome_error_page' });
+  assert.deepEqual(errChromeUrl, { type: 'error', id: 'c-url', code: 'otter_network_error', reason: 'chrome_error_page', sent: false });
   assert.ok(removed.includes(1), 'chrome-error tab must be closed');
 
   // 2. executeScript rejects on error page / proxy / auth (even with query noise) / closed tab / generic scripting error (including TypeError reading 'proxy')
@@ -758,9 +758,9 @@ test('worker classifies Chrome error pages, proxy/network errors, login redirect
 
   // 3. runInOtter returns { code: 'otter_interface', reason: 'composer_not_found' } (and strips unallowlisted reason)
   const composerReply = await runCase('c-comp', 'https://otter.ai/otter-chat', async () => [{ result: { code: 'otter_interface', reason: 'composer_not_found' } }]);
-  assert.deepEqual(composerReply, { type: 'error', id: 'c-comp', code: 'otter_interface', reason: 'composer_not_found' });
+  assert.deepEqual(composerReply, { type: 'error', id: 'c-comp', code: 'otter_interface', reason: 'composer_not_found', sent: false });
   const badReasonReply = await runCase('c-bad-reason', 'https://otter.ai/otter-chat', async () => [{ result: { code: 'otter_interface', reason: 'untrusted_arbitrary_reason' } }]);
-  assert.deepEqual(badReasonReply, { type: 'error', id: 'c-bad-reason', code: 'otter_interface' });
+  assert.deepEqual(badReasonReply, { type: 'error', id: 'c-bad-reason', code: 'otter_interface', sent: false });
 
   // 4. Error AFTER submitted=true becomes otter_read_lost (never 'NOT sent' otter_network_error)
   currentTabUrl = 'https://otter.ai/otter-chat';
@@ -843,7 +843,7 @@ test('worker classifies Chrome error pages, proxy/network errors, login redirect
     if (recNetErr) break;
     await setImmediate();
   }
-  assert.deepEqual(recNetErr, { type: 'error', id: 'c-rec-neterr', code: 'otter_network_error', reason: 'chrome_error_page' });
+  assert.deepEqual(recNetErr, { type: 'error', id: 'c-rec-neterr', code: 'otter_network_error', reason: 'chrome_error_page', sent: false });
 
   // Now network returns: fast-path STILL has seedThread (was NOT poisoned in badSeeds!) and succeeds
   navStage = 2;
@@ -937,7 +937,7 @@ test('worker skips clearStagedFiles when closing tab, bounds clearStagedFiles wa
     if (closeReply) break;
     await setImmediate();
   }
-  assert.deepEqual(closeReply, { type: 'error', id: 'hang-close', code: 'otter_interface', reason: 'send_button_unavailable' });
+  assert.deepEqual(closeReply, { type: 'error', id: 'hang-close', code: 'otter_interface', reason: 'send_button_unavailable', sent: false });
   assert.ok(removed.includes(1), 'new-chat failure tab must be closed');
   assert.equal(scriptCalls.some(c => c.fn === 'clearStagedFiles'), false, 'must skip clearStagedFiles when tab is closed');
 
@@ -955,7 +955,7 @@ test('worker skips clearStagedFiles when closing tab, bounds clearStagedFiles wa
     if (keepReply) break;
     await new Promise(r => setTimeout(r, 50));
   }
-  assert.deepEqual(keepReply, { type: 'error', id: 'hang-keep', code: 'otter_interface', reason: 'send_button_unavailable' });
+  assert.deepEqual(keepReply, { type: 'error', id: 'hang-keep', code: 'otter_interface', reason: 'send_button_unavailable', sent: false });
   assert.equal(removed.includes(2), false, 'existing thread non-closing failure keeps tab open');
   const clearCall = scriptCalls.find(c => c.fn === 'clearStagedFiles');
   assert.equal(clearCall?.injectImmediately, true, 'clearStagedFiles must pass injectImmediately: true');
@@ -1073,14 +1073,14 @@ test('worker detects login redirects in waitTabPath, keeps badSeeds clean on tra
 
   // 1. Login redirect during seed recovery -> otter_login (never otter_work_unavailable)
   scenario = 'login_otter';
-  assert.deepEqual((await runPrompt('rec-login-1')).reply, { type: 'error', id: 'rec-login-1', code: 'otter_login' });
+  assert.deepEqual((await runPrompt('rec-login-1')).reply, { type: 'error', id: 'rec-login-1', code: 'otter_login', sent: false });
   scenario = 'login_google';
-  assert.deepEqual((await runPrompt('rec-login-2')).reply, { type: 'error', id: 'rec-login-2', code: 'otter_login' });
+  assert.deepEqual((await runPrompt('rec-login-2')).reply, { type: 'error', id: 'rec-login-2', code: 'otter_login', sent: false });
 
   // 2. Transient page_not_loaded across all attempts -> otter_unavailable + page_not_loaded, seed NOT poisoned, preparing_message refreshed
   scenario = 'transient_not_loaded';
   const transient = await runPrompt('rec-not-loaded');
-  assert.deepEqual(transient.reply, { type: 'error', id: 'rec-not-loaded', code: 'otter_unavailable', reason: 'page_not_loaded' });
+  assert.deepEqual(transient.reply, { type: 'error', id: 'rec-not-loaded', code: 'otter_unavailable', reason: 'page_not_loaded', sent: false });
   const prepCount = transient.events.filter(e => e.type === 'progress' && e.phase === 'preparing_message').length;
   assert.ok(prepCount >= 2, `expected refreshed preparing_message progress events, got ${prepCount}`);
 
@@ -1116,5 +1116,5 @@ test('worker detects login redirects in waitTabPath, keeps badSeeds clean on tra
   // 4. Non-transient sidebar_not_found -> otter_work_unavailable with reason sidebar_not_found
   scenario = 'sidebar_missing';
   const missing = await runPrompt('rec-sidebar-missing');
-  assert.deepEqual(missing.reply, { type: 'error', id: 'rec-sidebar-missing', code: 'otter_work_unavailable', reason: 'sidebar_not_found' });
+  assert.deepEqual(missing.reply, { type: 'error', id: 'rec-sidebar-missing', code: 'otter_work_unavailable', reason: 'sidebar_not_found', sent: false });
 });

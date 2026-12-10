@@ -574,3 +574,40 @@ test('repeated pre-send browser failures pause dispatch, run one probe, and resu
   assert.equal((await api.health()).dispatch_paused, undefined);
   browser.send({ type: 'result', id: probe.id, text: 'Probe answer', thread_url: urlA });
 });
+
+test('a transient error with browser-confirmed sent:false is retried twice, then fails as safe to resubmit', async t => {
+  const { jobs, clock } = clockStore(t);
+  const job = jobs.submit({ prompt: 'Retry me', conversation_key: 'codex:retry' }).job;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    jobs.takeNext();
+    assert.equal(jobs.settleFailure(job.job_id, { code: 'otter_unavailable', message: 'x', sent: false }), 'requeued', `attempt ${attempt}`);
+    assert.equal(jobs.takeNext(), null, 'the retry waits 30 s');
+    clock.value += 30_000;
+  }
+  jobs.takeNext();
+  assert.equal(jobs.settleFailure(job.job_id, { code: 'otter_unavailable', message: 'x', sent: false }), 'failed');
+  const state = await jobs.status(job.job_id, 0, signal());
+  assert.equal(state.submitted, false);
+  assert.equal(state.error.sent, false);
+  assert.equal(state.next_action, 'resubmit_safe');
+
+  const unconfirmed = jobs.submit({ prompt: 'No proof', conversation_key: 'codex:noproof' }).job;
+  jobs.takeNext();
+  assert.equal(jobs.settleFailure(unconfirmed.job_id, { code: 'otter_unavailable', message: 'x' }), 'failed', 'no proof from the browser, no automatic resend');
+});
+
+test('the gateway carries sent:false from the browser into an automatic retry', { timeout: 10_000 }, async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-sent-flag-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const api = await startGateway(t, { jobsDir });
+  const browser = await api.connect();
+  const job = await api.submit({ prompt: 'Flaky VPN', conversation_key: 'codex:vpn' });
+  const run = await browser.next('run');
+  browser.send({ type: 'error', id: run.id, code: 'otter_network_error', reason: 'chrome_error_page', sent: false });
+  const state = await waitFor(async () => {
+    const current = await api.status(job.job_id);
+    return current.status === 'queued' && current;
+  });
+  assert.equal(state.requeues, 1);
+  assert.ok(state.not_before);
+});

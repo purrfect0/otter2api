@@ -35,6 +35,11 @@ const requeueDelay = error => {
   if (error.code === 'otter_thread_unavailable' && error.reason === 'thread_not_rendered') return 20_000;
   return undefined;
 };
+// Transient browser-session errors are retried automatically, but only when the browser proved
+// that Send was never clicked (error.sent === false).
+const AUTO_RETRY_CODES = new Set(['otter_unavailable', 'otter_network_error', 'otter_interface', 'otter_work_unavailable']);
+const AUTO_RETRY_LIMIT = 2;
+const AUTO_RETRY_MS = 30_000;
 const MAX_REQUEUES = 5;
 // Scheduler: a namespace (text before ':' in conversation_key, e.g. codex / antigravity) that
 // already runs this many jobs yields to other namespaces; otherwise jobs run FIFO by submit order.
@@ -81,6 +86,7 @@ const errorRecord = z.strictObject({
   code: z.string().max(80),
   message: z.string().max(500),
   reason: z.string().regex(/^[a-z0-9_]{1,64}$/).optional(),
+  sent: z.literal(false).optional(),
 });
 const storedBase = {
   version: z.literal(1),
@@ -131,6 +137,7 @@ const cleanError = error => ({
   code: String(error.code).slice(0, 80),
   message: String(error.message).slice(0, 500),
   ...(typeof error.reason === 'string' && /^[a-z0-9_]{1,64}$/.test(error.reason) ? { reason: error.reason } : {}),
+  ...(error.sent === false ? { sent: false } : {}),
 });
 
 function submissionFingerprint(prompt, attachments = []) {
@@ -143,7 +150,7 @@ function nextAction(job) {
   if (job.status !== 'failed') return 'wait';
   if (job.error?.reason === 'upload_partial_limit') return 'rotate_chat';
   // Only codes raised by a check that runs before the prompt is typed prove the turn was not sent.
-  if (job.submitted === false && (NOT_SUBMITTED_CODES.has(job.error?.code) || job.error?.code === 'queue_expired')) {
+  if (job.submitted === false && (job.error?.sent === false || NOT_SUBMITTED_CODES.has(job.error?.code) || job.error?.code === 'queue_expired')) {
     return 'resubmit_safe';
   }
   if (job.submitted === true && (job.otter_thread_url || job.result?.otter_thread_url)) return 'fetch_thread';
@@ -434,8 +441,8 @@ export function createJobStore(directory, {
   function fail(job, error, options) {
     const current = get(job.job_id);
     const preSubmitPhase = current.phase === undefined || current.phase === 'opening_chat';
-    const submitted = current.submitted === undefined && !NEVER_INFER_UNSENT.has(error.code) &&
-      (NOT_SUBMITTED_CODES.has(error.code) || preSubmitPhase)
+    const submitted = current.submitted === undefined && (error.sent === false || (!NEVER_INFER_UNSENT.has(error.code) &&
+      (NOT_SUBMITTED_CODES.has(error.code) || preSubmitPhase)))
       ? { submitted: false }
       : {};
     finish(current, { ...submitted, status: 'failed', error: cleanError(error) }, options);
@@ -669,7 +676,11 @@ export function createJobStore(directory, {
         return 'recovering';
       }
       // A forced requeue (dispatch pause) is only allowed for errors that prove the turn was not sent.
-      const delay = requeueMs !== undefined && NOT_SUBMITTED_CODES.has(error.code) ? requeueMs : requeueDelay(error);
+      const autoRetry = error.sent === false && AUTO_RETRY_CODES.has(error.code) && (current.requeues ?? 0) < AUTO_RETRY_LIMIT
+        ? AUTO_RETRY_MS : undefined;
+      const delay = requeueMs !== undefined && (NOT_SUBMITTED_CODES.has(error.code) || error.sent === false)
+        ? requeueMs
+        : (requeueDelay(error) ?? autoRetry);
       if (delay !== undefined && current.submitted !== true && (current.requeues ?? 0) < MAX_REQUEUES) {
         const timestamp = now();
         const {

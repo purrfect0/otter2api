@@ -432,7 +432,7 @@ async function execute(socket, message) {
   const readOnly = message.type === 'fetch_thread';
   const attachedFiles = !readOnly && Array.isArray(files) ? files : [];
   if (activeJobs.size >= MAX_CONCURRENT_JOBS || activeJobs.has(id)) {
-    send(socket, { type: 'error', id, code: 'browser_busy' });
+    send(socket, { type: 'error', id, code: 'browser_busy', sent: false });
     return;
   }
   if (typeof id !== 'string' || (!readOnly && (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 18_000)) ||
@@ -672,6 +672,9 @@ async function execute(socket, message) {
 
     const stage = readOnly ? await runReadOnly() : await runPromptJob();
     if (job.cancelled || stage?.cancelled) return;
+    // runInOtter returns `submitted: true` right after clicking Send and never returns an error
+    // after the click, so any error from this stage proves the prompt was not sent.
+    const provenUnsent = !readOnly && !stage?.result?.submitted;
     if (stage?.error) {
       const code = readOnly && stage.error === 'otter_network_error' ? 'otter_read_lost' : stage.error;
       const reason = sanitizeReason(stage.reason);
@@ -680,6 +683,7 @@ async function execute(socket, message) {
         id,
         code,
         ...(reason ? { reason } : {}),
+        ...(provenUnsent ? { sent: false } : {}),
       };
     } else {
       let result = stage?.result;
@@ -720,6 +724,7 @@ async function execute(socket, message) {
             id,
             code: code ?? 'otter_answer',
             ...(reason ? { reason } : {}),
+            ...(provenUnsent ? { sent: false } : {}),
           };
     }
   } catch (error) {
