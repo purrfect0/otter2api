@@ -440,6 +440,8 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     }
   }
   document.documentElement?.removeAttribute?.('data-otter2api-query-uuid');
+  // INVARIANT: nothing is awaited between click() and the `submitted: true` return below. The
+  // worker relies on it: a runInOtter result can only be lost before the click (see injectRun).
   submit.click();
 
   const serverState = {

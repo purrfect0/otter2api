@@ -32,6 +32,8 @@ export const RECOVERABLE_CODES = new Set([
 // back to the head of its conversation after the delay instead of failing.
 const requeueDelay = error => {
   if (error.code === 'otter_thread_busy') return 60_000;
+  // The worker was still releasing a cancelled run's tab; it proved this turn was never sent.
+  if (error.code === 'browser_busy' && error.sent === false) return 5_000;
   if (error.code === 'otter_thread_unavailable' && error.reason === 'thread_not_rendered') return 20_000;
   return undefined;
 };
@@ -213,7 +215,7 @@ function basePublicStatus(job) {
 export function createJobStore(directory, {
   now = Date.now, maxPending = MAX_PENDING, maxStored = MAX_STORED, onQuarantine = () => {},
   recoveryBackoffMs = RECOVERY_BACKOFF_MS, recoveryRetryMs = RECOVERY_RETRY_MS, recoveryWindowMs = RECOVERY_WINDOW_MS,
-  onLaneReleased = () => {},
+  onLaneReleased = () => {}, autoRetryMs = AUTO_RETRY_MS,
 } = {}) {
   const records = new Map();
   const requests = new Map();
@@ -550,7 +552,7 @@ export function createJobStore(directory, {
     hasRequest: requestId => Boolean(requestId && requests.has(requestId)),
     pendingCount: () => [...records.values()].filter(job => !terminal(job)).length,
     maxPending: () => maxPending,
-    queuedCount: () => [...records.values()].filter(job => job.status === 'queued').length,
+    queuedCount: (filter = () => true) => [...records.values()].filter(job => job.status === 'queued' && filter(job)).length,
     runningCount: () => [...records.values()].filter(job => job.status === 'running').length,
     storedCount: () => records.size,
     recoveringCount: () => [...records.values()].filter(job => job.status === 'recovering').length,
@@ -595,10 +597,14 @@ export function createJobStore(directory, {
       if (job.request_id) requests.set(job.request_id, job.job_id);
       return { job: publicStatus(job), created: true };
     },
-    takeNext() {
+    /**
+     * Starts the next eligible job. `canRun` skips jobs the connected browser cannot run; only lane
+     * heads are eligible, so a skipped head keeps its whole conversation waiting (FIFO holds).
+     */
+    takeNext({ canRun = () => true } = {}) {
       maintain();
       const snap = scheduleSnapshot(true);
-      const next = snap.eligible[0];
+      const next = snap.eligible.find(job => canRun(job));
       if (!next) return null;
       const started = now();
       const { not_before_ms, ...ready } = next;
@@ -675,10 +681,11 @@ export function createJobStore(directory, {
         startRecovery(current, error);
         return 'recovering';
       }
-      // A forced requeue (dispatch pause) is only allowed for errors that prove the turn was not sent.
+      // A forced requeue (dispatch pause) is an automatic resend, so it needs the browser's proof
+      // that Send was never clicked; an error code alone (e.g. a script exception) is not enough.
       const autoRetry = error.sent === false && AUTO_RETRY_CODES.has(error.code) && (current.requeues ?? 0) < AUTO_RETRY_LIMIT
-        ? AUTO_RETRY_MS : undefined;
-      const delay = requeueMs !== undefined && (NOT_SUBMITTED_CODES.has(error.code) || error.sent === false)
+        ? autoRetryMs : undefined;
+      const delay = requeueMs !== undefined && error.sent === false
         ? requeueMs
         : (requeueDelay(error) ?? autoRetry);
       if (delay !== undefined && current.submitted !== true && (current.requeues ?? 0) < MAX_REQUEUES) {

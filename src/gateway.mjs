@@ -28,6 +28,13 @@ const BREAKER_CODES = new Set([
 const BREAKER_THRESHOLD = 3;
 const BREAKER_WINDOW_MS = 120_000;
 const BREAKER_PAUSES_MS = [60_000, 120_000, 300_000];
+// The breaker measures time on a monotonic clock, so a wall-clock step (NTP) cannot stretch a pause.
+const mono = () => performance.now();
+// A probe ending with one of these says nothing about the Otter session: the next job probes.
+const BREAKER_NO_EVIDENCE = new Set([
+  'browser_upgrade_required', 'browser_offline', 'browser_busy', 'browser_disconnected', 'otter_timeout',
+  'otter_idle_timeout', 'outcome_unknown', 'job_store_unavailable', 'client_cancelled',
+]);
 // The browser starts its own deadline after the gateway does; give its final answer time to arrive.
 const runGraceMs = deadlineMs => Math.min(30_000, Math.round(deadlineMs / 30));
 const errors = {
@@ -87,6 +94,7 @@ const errorReasons = {
   upload_partial_limit: [['otter_upload_failed'], 'Otter accepted fewer files than attached (often the ~10-file cumulative limit per chat — rotate conversation_key with -r2 and retry)'],
   upload_timeout: [['otter_upload_failed'], 'file upload timed out before Otter finished processing (if reusing a chat with prior files, rotate conversation_key with -r2)'],
   thread_not_rendered: [['otter_thread_unavailable'], 'the saved chat has history but did not render in this tab; the message was not sent'],
+  query_uuid_mismatch: [['otter_answer'], 'the captured answer belongs to a different message than the one this job sent'],
 };
 
 function failure(code, reason) {
@@ -210,23 +218,28 @@ export function createGateway({
     breaker.open = true;
     breaker.reason = code;
     breaker.probeJob = undefined;
-    breaker.pausedUntil = Date.now() + pause;
+    breaker.pausedUntil = mono() + pause;
     onLog('WARN', `Dispatch paused for ${Math.round(pause / 1000)} s after repeated ${code} failures; one probe job runs next.`);
+    armBreakerTimer(pause);
+  }
+
+  function armBreakerTimer(ms) {
     clearTimeout(breaker.timer);
-    breaker.timer = setTimeout(() => { breaker.timer = undefined; pump(); }, pause + 10);
+    breaker.timer = setTimeout(() => { breaker.timer = undefined; pump(); }, Math.max(0, ms) + 10);
     breaker.timer.unref?.();
   }
 
   /** Records a pre-send browser failure; returns true when dispatch is (now) paused. */
   function recordBreakerFailure(code, jobId) {
-    const timestamp = Date.now();
+    const timestamp = mono();
     if (breaker.open) {
       // The probe failed the same way: pause longer. Other in-flight jobs only wait.
       if (breaker.probeJob === jobId) tripBreaker(code);
       return true;
     }
-    breaker.failures = breaker.failures.filter(time => timestamp - time < BREAKER_WINDOW_MS);
-    breaker.failures.push(timestamp);
+    // Count distinct jobs: one job retrying against its own broken chat must not pause every lane.
+    breaker.failures = breaker.failures.filter(entry => timestamp - entry.at < BREAKER_WINDOW_MS && entry.jobId !== jobId);
+    breaker.failures.push({ at: timestamp, jobId });
     if (breaker.failures.length >= breakerThreshold) {
       tripBreaker(code);
       return true;
@@ -240,12 +253,21 @@ export function createGateway({
     if (wasOpen) queueMicrotask(pump);
   }
 
+  // Jobs the connected browser cannot run wait in the queue instead of failing in a burst.
+  const workerCanRun = job => workerSupportsWork && (!job.conversation_key || workerSupportsThreads) &&
+    (!job.attachments?.length || workerSupportsFiles);
+
   function pump() {
     if (closing || !jobs || storeFailed || worker?.readyState !== WebSocket.OPEN) return;
     while (activeRuns.size < workerMaxConcurrency) {
       if (breaker.open) {
         // While paused nothing runs; afterwards exactly one probe runs until it sends or fails.
-        if (Date.now() < breaker.pausedUntil || breaker.probeJob) return;
+        if (mono() < breaker.pausedUntil) {
+          // A timer that fired a little early must not leave the pause without a timer.
+          if (!breaker.timer) armBreakerTimer(breaker.pausedUntil - mono());
+          return;
+        }
+        if (breaker.probeJob) return;
       }
       let recovering = 0;
       try { recovering = jobs.recoveringCount(); } catch { reportStoreError(); return; }
@@ -254,7 +276,7 @@ export function createGateway({
       const limit = Math.max(Math.min(2, workerMaxConcurrency), workerMaxConcurrency + RECOVERY_EXTRA_SLOTS - recovering);
       if (activeRuns.size >= limit) return;
       let next;
-      try { next = jobs.takeNext(); } catch { reportStoreError(); return; }
+      try { next = jobs.takeNext({ canRun: workerCanRun }); } catch { reportStoreError(); return; }
       if (!next) {
         scheduleDeferredPump();
         return;
@@ -292,9 +314,10 @@ export function createGateway({
           let requeueMs;
           if (BREAKER_CODES.has(detail.code) && !sent) {
             // Jobs that fail while the session is broken go back to the queue and wait for the probe.
-            if (recordBreakerFailure(detail.code, next.job_id)) requeueMs = Math.max(1_000, breaker.pausedUntil - Date.now());
+            if (recordBreakerFailure(detail.code, next.job_id)) requeueMs = Math.max(1_000, breaker.pausedUntil - mono());
           } else if (breaker.open && breaker.probeJob === next.job_id) {
-            resetBreaker(`probe ended with ${detail.code}`);
+            if (BREAKER_NO_EVIDENCE.has(detail.code)) breaker.probeJob = undefined;
+            else resetBreaker(`probe ended with ${detail.code}`);
           }
           const outcome = jobs.settleFailure(next.job_id, {
             code: detail.code, message: detail.message, ...(detail.reason ? { reason: detail.reason } : {}),
@@ -312,7 +335,16 @@ export function createGateway({
         if (result.queryUuid) jobs.markSubmitted(next.job_id, result.queryUuid);
         const storedUuid = jobs.lookupForThreadRead(next.job_id).query_message_uuid;
         if (result.queryUuid && storedUuid && result.queryUuid !== storedUuid) {
-          onLog('WARN', `Job ${next.job_id}: the captured answer reports message ${result.queryUuid}, but the job was sent as ${storedUuid}.`);
+          // Never hand out an answer that belongs to another turn: read this turn again by the
+          // message id it was sent with (automatic recovery), or fail with a pointer to the chat.
+          onLog('WARN', `Job ${next.job_id}: the captured answer reports message ${result.queryUuid}, but the job was sent as ${storedUuid}; recovering the turn by its message id.`);
+          breakerSuccess();
+          const mismatch = failure('otter_answer', 'query_uuid_mismatch');
+          const outcome = jobs.settleFailure(next.job_id, {
+            code: mismatch.code, message: mismatch.message, reason: 'query_uuid_mismatch',
+          }, { recover: recoveryCapable });
+          if (outcome === 'recovering') scheduleRecovery();
+          return;
         }
         jobs.complete(next, { answer: result.content, otter_thread_url: result.url });
         breakerSuccess();
@@ -693,10 +725,13 @@ export function createGateway({
           active_jobs: activeRuns.size,
           max_concurrency: connected ? workerMaxConcurrency : 0,
           queued_jobs: jobs && !storeFailed ? jobs.queuedCount() : null,
+          ...(connected && jobs && !storeFailed && jobs.queuedCount(job => !workerCanRun(job))
+            ? { incompatible_queued_jobs: jobs.queuedCount(job => !workerCanRun(job)) }
+            : {}),
           ...(breaker.open ? {
             dispatch_paused: true,
             pause_reason: breaker.reason,
-            resume_at: new Date(breaker.pausedUntil).toISOString(),
+            resume_at: new Date(Date.now() + Math.max(0, breaker.pausedUntil - mono())).toISOString(),
             ...(breaker.probeJob ? { probe_job_id: breaker.probeJob } : {}),
           } : {}),
           ...(jobs && !storeFailed ? {

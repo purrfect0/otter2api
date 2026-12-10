@@ -200,8 +200,11 @@ test('a legacy worker cannot send to Otter in place of a Work-enabled worker', a
   worker.on('message', payload => seen.push(JSON.parse(payload).type));
   const submitted = await gateway.submit({ prompt: 'Follow up', conversation_key: 'codex:camera' });
   const queued = await submitted.json();
-  const failed = await gateway.status(queued.job_id, 2_000);
-  assert.equal(failed.error.code, 'browser_upgrade_required');
+  // The job waits for a capable worker instead of failing (no burst of browser_upgrade_required).
+  const waiting = await gateway.status(queued.job_id, 300);
+  assert.equal(waiting.status, 'queued');
+  const health = await (await fetch(`${gateway.base}/health`, { headers: gateway.headers })).json();
+  assert.equal(health.incompatible_queued_jobs, 1);
   const synchronous = await gateway.complete();
   assert.equal((await synchronous.json()).error.code, 'browser_upgrade_required');
   const pong = once(worker, 'message');
@@ -735,10 +738,9 @@ test('stages local files for POST /v1/jobs, streams chunks over WebSocket, clean
   await once(worker, 'close');
   const oldWorker = await connectWorker(gateway, true, true, true);
   const unsupported = await (await gateway.submit({ prompt: 'Old worker upload', files: [imgPath] })).json();
-  const failedOld = await gateway.status(unsupported.job_id, 1_000);
-  assert.equal(failedOld.status, 'failed');
-  assert.equal(failedOld.submitted, false);
-  assert.equal(failedOld.error.code, 'browser_upgrade_required');
+  const waitingOld = await gateway.status(unsupported.job_id, 300);
+  assert.equal(waitingOld.status, 'queued', 'a file job waits for a worker that supports files');
+  assert.equal(waitingOld.submitted, undefined);
   oldWorker.close();
 });
 

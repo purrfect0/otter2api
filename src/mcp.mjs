@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { fetchThreadSchema, statusInputSchema, submitSchema, taskSchema, VERSION } from './contract.mjs';
@@ -16,6 +17,22 @@ function jobResult(job) {
 // common MCP tool timeouts (Codex: 125 s). A longer answer is not lost: the job keeps running and
 // the caller continues with otter_status.
 const ASK_WAIT_MS = 100_000;
+// An identical otter_ask repeated while its job is still pending (for example after a client-side
+// tool timeout) joins that job instead of sending the prompt to Otter a second time. The key is
+// per MCP process and is dropped once the job ends, so a later identical question is asked anew.
+const ASK_DEDUPE_MS = 15 * 60_000;
+const pendingAsks = new Map();
+
+function stillWorking(job, note) {
+  return {
+    structuredContent: job,
+    content: [{
+      type: 'text',
+      text: `${note} (status ${job.status}${job.phase ? `, phase ${job.phase}` : ''}). ` +
+        `job_id: ${job.job_id}. Continue with otter_status for this job_id; do not ask again.`,
+    }],
+  };
+}
 
 serveStdio(() => {
   const server = new McpServer({ name: 'otter2api', version: VERSION });
@@ -25,17 +42,52 @@ serveStdio(() => {
     inputSchema: taskSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async ({ prompt, files, context }, ctx) => {
+    // The wait budget starts before the files are staged. Staging itself is not cut short: an
+    // abort mid-POST keeps the request_id below, so a retried ask joins the job it created.
+    const deadline = Date.now() + ASK_WAIT_MS;
+    const signal = ctx.mcpReq.signal;
+    const key = createHash('sha256').update(JSON.stringify([prompt, files ?? null, context ?? null])).digest('hex');
+    for (const [stale, entry] of pendingAsks) if (Date.now() - entry.at > ASK_DEDUPE_MS) pendingAsks.delete(stale);
+    const fresh = () => {
+      const created = { requestId: `mcp-ask-${randomUUID()}`, at: Date.now() };
+      pendingAsks.set(key, created);
+      return created;
+    };
+    let entry = pendingAsks.get(key);
+    const reused = Boolean(entry);
+    entry ??= fresh();
+    const post = requestId => apiRequest('/v1/jobs', {
+      request_id: requestId,
+      prompt,
+      ...(files ? { files } : {}),
+      ...(context ? { context } : {}),
+    }, signal);
     try {
-      const signal = ctx.mcpReq.signal;
-      let job = await apiRequest('/v1/jobs', {
-        prompt,
-        ...(files ? { files } : {}),
-        ...(context ? { context } : {}),
-      }, signal);
-      const deadline = Date.now() + ASK_WAIT_MS;
-      while ((job.status === 'queued' || job.status === 'running') && deadline - Date.now() > 1_000) {
+      let job;
+      try {
+        job = await post(entry.requestId);
+      } catch (error) {
+        // The attached files changed since the pending ask, so this is a different question.
+        if (!reused || error.code !== 'idempotency_conflict') throw error;
+        entry = fresh();
+        job = await post(entry.requestId);
+      }
+      if (reused && job.status === 'failed' && job.next_action === 'resubmit_safe') {
+        // The earlier copy provably never reached Otter: ask again under a fresh id.
+        entry = fresh();
+        job = await post(entry.requestId);
+      }
+      if (job.status === 'queued') {
+        const health = await apiRequest('/health', undefined, signal).catch(() => null);
+        if (health?.browser_connected === false) {
+          return stillWorking(job, 'The Otter browser is offline; the question is queued and will be sent once it reconnects');
+        }
+      }
+      const pending = status => status === 'queued' || status === 'running' || status === 'recovering';
+      while (pending(job.status) && deadline - Date.now() > 1_000) {
         job = await apiRequest(`/v1/jobs/${job.job_id}`, undefined, signal, { wait_ms: Math.min(25_000, deadline - Date.now()) });
       }
+      if (!pending(job.status)) pendingAsks.delete(key);
       if (job.status === 'ready_for_review') {
         const url = job.result.otter_thread_url;
         return { content: [{ type: 'text', text: url ? `${job.result.answer}\n\nOtter chat: ${url}` : job.result.answer }] };
@@ -43,15 +95,11 @@ serveStdio(() => {
       if (job.status === 'failed') {
         return errorResult({ code: job.error.code, message: `${job.error.message} (job_id ${job.job_id}; next_action: ${job.next_action})` });
       }
-      return {
-        structuredContent: job,
-        content: [{
-          type: 'text',
-          text: `Otter is still working on this question (status ${job.status}${job.phase ? `, phase ${job.phase}` : ''}). ` +
-            `job_id: ${job.job_id}. Continue with otter_status for this job_id; do not ask again.`,
-        }],
-      };
+      return stillWorking(job, 'Otter is still working on this question');
     } catch (error) {
+      // Only a definite answer from the gateway proves that no job exists for this request_id;
+      // after an abort or a local timeout the job may exist, so a retry must join it.
+      if (typeof error?.status === 'number' && !signal.aborted) pendingAsks.delete(key);
       return errorResult(error);
     }
   });

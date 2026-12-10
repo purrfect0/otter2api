@@ -493,6 +493,37 @@ test('gateway recovers a submitted timeout by message id and only then runs the 
   assert.equal((await api.status(follow.job_id)).status, 'running');
 });
 
+test('an answer captured for a different message id is never returned; the turn is recovered by its own id', { timeout: 10_000 }, async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-uuid-mismatch-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const logs = [];
+  const api = await startGateway(t, {
+    jobsDir, recoveryTickMs: 20, onLog: (level, message) => logs.push(message),
+    storeOptions: { recoveryBackoffMs: [40, 40], recoveryRetryMs: 40 },
+  });
+  const browser = await api.connect();
+  const job = await api.submit({ prompt: 'Mismatch turn', conversation_key: 'codex:mismatch' });
+  const run = await browser.next('run');
+  browser.send({ type: 'submitted', id: run.id, query_message_uuid: queryUuid });
+  browser.send({ type: 'thread', id: run.id, thread_url: urlA });
+  await waitFor(async () => (await api.status(job.job_id)).otter_thread_url === urlA);
+  browser.send({ type: 'result', id: run.id, text: 'Answer of another turn', thread_url: urlA, query_message_uuid: '44444444-4444-4444-8444-444444444444' });
+
+  const recovering = await waitFor(async () => {
+    const state = await api.status(job.job_id);
+    return state.phase === 'recovering' && state;
+  });
+  assert.equal(recovering.status, 'running');
+  assert.ok(logs.some(line => /recovering the turn by its message id/.test(line)));
+  const read = await browser.next('fetch_thread');
+  assert.equal(read.query_message_uuid, queryUuid);
+  browser.send({ type: 'result', id: read.id, text: 'Own answer', thread_url: urlA, matched_turn: true });
+  const done = await api.status(job.job_id, 2_000);
+  assert.equal(done.status, 'ready_for_review');
+  assert.equal(done.recovered, true);
+  assert.equal(done.result.answer, 'Own answer');
+});
+
 test('graceful shutdown leaves a submitted run for recovery after restart', { timeout: 10_000 }, async t => {
   const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-recovery-close-'));
   t.after(() => rm(jobsDir, { recursive: true, force: true }));
@@ -549,10 +580,16 @@ test('repeated pre-send browser failures pause dispatch, run one probe, and resu
   const runs = () => browser.inbound.filter(m => m.type === 'run');
   await waitFor(() => runs().length === 4);
   const byPrompt = text => runs().find(r => r.prompt.includes(text));
-  for (const i of [1, 2, 3, 4]) browser.send({ type: 'error', id: byPrompt(`Breaker job ${i}`).id, code: 'otter_work_unavailable' });
-  await waitFor(async () => (await api.status(jobs[3].job_id)).status === 'queued');
-  assert.equal((await api.status(jobs[0].job_id)).status, 'failed');
-  assert.equal((await api.status(jobs[1].job_id)).status, 'failed');
+  for (const i of [1, 2, 3]) browser.send({ type: 'error', id: byPrompt(`Breaker job ${i}`).id, code: 'otter_work_unavailable', sent: false });
+  await waitFor(async () => (await api.status(jobs[2].job_id)).status === 'queued');
+  // Without the browser's proof that Send was not clicked, a failure is never resent automatically.
+  browser.send({ type: 'error', id: byPrompt('Breaker job 4').id, code: 'otter_work_unavailable' });
+  await waitFor(async () => (await api.status(jobs[3].job_id)).status === 'failed');
+  for (const i of [0, 1]) {
+    const early = await api.status(jobs[i].job_id);
+    assert.equal(early.status, 'queued', 'unsent failures before the pause are retried automatically');
+    assert.ok(Date.parse(early.not_before) - Date.now() > 20_000);
+  }
   const third = await api.status(jobs[2].job_id);
   assert.equal(third.status, 'queued', 'the job that tripped the pause waits instead of failing');
   assert.equal(third.requeues, 1);
@@ -569,10 +606,55 @@ test('repeated pre-send browser failures pause dispatch, run one probe, and resu
   assert.equal(runs().length, 5, 'exactly one probe runs after the pause');
   const probe = runs()[4];
   browser.send({ type: 'submitted', id: probe.id, query_message_uuid: queryUuid });
-  await waitFor(() => runs().length === 7, 3_000);
+  await waitFor(() => runs().length === 6, 3_000);
   assert.equal((await api.status(jobs[2].job_id)).status, 'running');
   assert.equal((await api.health()).dispatch_paused, undefined);
   browser.send({ type: 'result', id: probe.id, text: 'Probe answer', thread_url: urlA });
+});
+
+test('one job failing repeatedly does not pause dispatch for everyone', { timeout: 10_000 }, async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-breaker-same-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const api = await startGateway(t, { jobsDir, breakerPausesMs: [300], storeOptions: { autoRetryMs: 30 } });
+  const browser = await api.connect();
+  const job = await api.submit({ prompt: 'Own broken chat' });
+  let from = 0;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const run = await browser.next('run', from);
+    from = browser.inbound.indexOf(run) + 1;
+    browser.send({ type: 'error', id: run.id, code: 'otter_work_unavailable', sent: false });
+    await waitFor(async () => (await api.status(job.job_id)).status !== 'running');
+    assert.equal((await api.health()).dispatch_paused, undefined, `attempt ${attempt}`);
+  }
+  const failed = await api.status(job.job_id);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.next_action, 'resubmit_safe');
+});
+
+test('a probe that ends without evidence about the session hands the probe to the next job', { timeout: 10_000 }, async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-breaker-probe-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const api = await startGateway(t, { jobsDir, breakerPausesMs: [300, 300], storeOptions: { autoRetryMs: 5_000 } });
+  const browser = await api.connect();
+  const jobs = [];
+  for (let i = 1; i <= 3; i++) jobs.push(await api.submit({ prompt: `Probe job ${i}` }));
+  const runs = () => browser.inbound.filter(m => m.type === 'run');
+  await waitFor(() => runs().length === 3);
+  for (const run of runs()) browser.send({ type: 'error', id: run.id, code: 'otter_work_unavailable', sent: false });
+  await waitFor(async () => (await api.health()).dispatch_paused === true);
+  jobs.push(await api.submit({ prompt: 'Probe job 4' }));
+  await waitFor(() => runs().length === 4, 3_000);
+  const firstProbe = runs()[3];
+  assert.match(firstProbe.prompt, /Probe job 4/);
+  browser.send({ type: 'error', id: firstProbe.id, code: 'browser_busy', sent: false });
+  await waitFor(async () => (await api.status(jobs[3].job_id)).status === 'queued');
+  assert.equal((await api.health()).dispatch_paused, true, 'browser_busy says nothing about the Otter session');
+  await waitFor(() => runs().length === 5, 3_000);
+  const secondProbe = runs()[4];
+  assert.match(secondProbe.prompt, /Probe job 3/);
+  browser.send({ type: 'submitted', id: secondProbe.id, query_message_uuid: queryUuid });
+  await waitFor(async () => (await api.health()).dispatch_paused === undefined);
+  browser.send({ type: 'result', id: secondProbe.id, text: 'Probe answer', thread_url: urlA });
 });
 
 test('a transient error with browser-confirmed sent:false is retried twice, then fails as safe to resubmit', async t => {

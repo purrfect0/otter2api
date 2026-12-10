@@ -1083,3 +1083,15 @@ test('triggerSidebarAiChat returns page_not_loaded vs sidebar_not_found reasons 
     { code: 'otter_work_unavailable', reason: 'work_toggle_unavailable' },
   );
 });
+
+test('runInOtter returns right after clicking Send, so its result cannot be lost after the click', () => {
+  const source = readFileSync(new URL('../extension/otter.js', import.meta.url), 'utf8');
+  const start = source.indexOf('submit.click();');
+  const end = source.indexOf('submitted: true,', start);
+  assert.ok(start > 0 && end > start);
+  const between = source.slice(start, end).replace(/async function pollServer[\s\S]*?\n  }\n/, '');
+  // Only nested function bodies (pollServer, read) may await; the straight-line path must not.
+  const straight = between.replace(/\{[^{}]*\}/g, '').replace(/\{[^{}]*\}/g, '').replace(/\{[^{}]*\}/g, '')
+    .replace(/\{[^{}]*\}/g, '').replace(/\{[^{}]*\}/g, '').replace(/\{[^{}]*\}/g, '');
+  assert.doesNotMatch(straight, /\bawait\b/);
+});

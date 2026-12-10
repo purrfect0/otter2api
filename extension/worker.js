@@ -74,11 +74,15 @@ const RECOVERY_REASONS = new Set([
 ]);
 const OTTER_LOGIN_PATH = /^\/(?:login|signin|sign-in|signup|logout)(?:\/|$)/i;
 const NET_ERROR_RE = /\bnet::ERR_[A-Z0-9_]+\b|\bERR_(?:PROXY_[A-Z0-9_]+|TUNNEL_CONNECTION_FAILED|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|NETWORK_CHANGED|CONNECTION_[A-Z0-9_]+|ADDRESS_UNREACHABLE|TIMED_OUT)\b/;
+// executeScript errors raised before the injected function could run at all.
+const SCRIPT_NEVER_RAN_RE = /Cannot access contents of url|Cannot access a chrome|showing error page|chrome-error:\/\/|No tab with id|net::ERR_/i;
 const sanitizeReason = reason => (typeof reason === 'string' && ALLOWED_REASONS.has(reason) ? reason : null);
 
+// Only an explicit verdict from runInOtter counts. A missing result (the page navigated or the
+// script result was lost) may come after Send was clicked, so it must never trigger a re-run.
 function isPreSubmitFailure(res) {
-  return !res || (!res.submitted && !res.ready &&
-    ['otter_classic_shell', 'otter_interface', 'otter_work_unavailable'].includes(res.code));
+  return Boolean(res) && !res.submitted && !res.ready &&
+    ['otter_classic_shell', 'otter_interface', 'otter_work_unavailable'].includes(res.code);
 }
 
 function classifyBrowserError(error) {
@@ -476,6 +480,23 @@ async function execute(socket, message) {
     }), stopped]);
     return frames?.[0]?.result;
   };
+  // Set while a runInOtter call that may click Send has no explicit verdict (its result was lost
+  // or the injection failed mid-run). Such a job is never reported as unsent and never re-run.
+  let clickUnproven = false;
+  const injectRun = async args => {
+    if (args[4]?.prepareOnly) return inject(runInOtter, args);
+    clickUnproven = true;
+    let res;
+    try {
+      res = await inject(runInOtter, args);
+    } catch (error) {
+      // Chrome refused to inject at all (error page, login redirect, missing tab): nothing was clicked.
+      if (SCRIPT_NEVER_RAN_RE.test(String(error?.message ?? error))) clickUnproven = false;
+      throw error;
+    }
+    if (typeof res?.code === 'string' && !res.submitted && !res.ready) clickUnproven = false;
+    return res;
+  };
   try {
     report('opening_chat');
     const runReadOnly = async () => {
@@ -525,7 +546,7 @@ async function execute(socket, message) {
                 await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
               }
               report('preparing_message');
-              const fastRes = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+              const fastRes = await injectRun([prompt, job.deadline, requestedThread, id, runOptions]);
               if (job.cancelled) return { cancelled: true };
               if (fastRes?.code === 'otter_network_error') {
                 return { error: 'otter_network_error', reason: sanitizeReason(fastRes.reason) ?? 'chrome_error_page' };
@@ -559,7 +580,7 @@ async function execute(socket, message) {
             await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
           }
           report('preparing_message');
-          res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+          res = await injectRun([prompt, job.deadline, requestedThread, id, runOptions]);
           if (res?.code === 'otter_network_error') {
             return { error: 'otter_network_error', reason: sanitizeReason(res.reason) ?? 'chrome_error_page' };
           }
@@ -580,7 +601,7 @@ async function execute(socket, message) {
             if (workRec?.ok) {
               if (job.cancelled) return { cancelled: true };
               report('preparing_message');
-              res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+              res = await injectRun([prompt, job.deadline, requestedThread, id, runOptions]);
               if (res?.code === 'otter_network_error') {
                 return { error: 'otter_network_error', reason: sanitizeReason(res.reason) ?? 'chrome_error_page' };
               }
@@ -604,7 +625,7 @@ async function execute(socket, message) {
             if (homeRec?.ok) {
               if (job.cancelled) return { cancelled: true };
               report('preparing_message');
-              res = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, runOptions]);
+              res = await injectRun([prompt, job.deadline, requestedThread, id, runOptions]);
               if (res?.code === 'otter_network_error') {
                 return { error: 'otter_network_error', reason: sanitizeReason(res.reason) ?? 'chrome_error_page' };
               }
@@ -627,6 +648,9 @@ async function execute(socket, message) {
       }), stopped.then(() => ({ cancelled: true }))]);
 
       if (job.cancelled || prepStage?.cancelled || prepStage?.error) return prepStage;
+      // With files every runInOtter call above was prepareOnly, which never types or clicks, so a
+      // lost result is still a proven pre-send failure.
+      if (attachedFiles.length > 0 && prepStage?.result == null) return { error: 'otter_interface', reason: 'script_injection_failed' };
       if (attachedFiles.length === 0 || !prepStage?.result?.ready) return prepStage;
 
       // Stream files over WS outside submitGate so parallel slots never wait on disk/IO
@@ -665,7 +689,7 @@ async function execute(socket, message) {
           await chrome.tabs.update?.(job.tabId, { active: true })?.catch?.(() => {});
         }
         report('uploading_files');
-        const submitResult = await inject(runInOtter, [prompt, job.deadline, requestedThread, id, { expectFiles: attachedFiles.length }]);
+        const submitResult = await injectRun([prompt, job.deadline, requestedThread, id, { expectFiles: attachedFiles.length }]);
         return { result: submitResult };
       }), stopped.then(() => ({ cancelled: true }))]);
     };
@@ -673,8 +697,11 @@ async function execute(socket, message) {
     const stage = readOnly ? await runReadOnly() : await runPromptJob();
     if (job.cancelled || stage?.cancelled) return;
     // runInOtter returns `submitted: true` right after clicking Send and never returns an error
-    // after the click, so any error from this stage proves the prompt was not sent.
-    const provenUnsent = !readOnly && !stage?.result?.submitted;
+    // after the click, so an explicit error verdict from this stage proves the prompt was not sent.
+    // A missing result (the page navigated or unloaded and the script result was lost) proves
+    // nothing: Send may already have been clicked.
+    const explicitVerdict = Boolean(stage?.error) || (typeof stage?.result?.code === 'string' && !stage.result.ready);
+    const provenUnsent = !readOnly && !clickUnproven && !stage?.result?.submitted && explicitVerdict;
     if (stage?.error) {
       const code = readOnly && stage.error === 'otter_network_error' ? 'otter_read_lost' : stage.error;
       const reason = sanitizeReason(stage.reason);
@@ -730,12 +757,16 @@ async function execute(socket, message) {
   } catch (error) {
     const classified = classifyBrowserError(error);
     const reason = sanitizeReason(classified.reason);
-    const code = job.submitted || readOnly ? 'otter_read_lost' : classified.code;
+    const code = job.submitted || readOnly || clickUnproven ? 'otter_read_lost' : classified.code;
+    // No click was attempted, or the last attempt returned a pre-click verdict or was refused by
+    // Chrome before the script ran: the prompt was provably not sent.
+    const provenUnsentCatch = !readOnly && !job.submitted && !clickUnproven;
     reply = {
       type: 'error',
       id,
       code,
       ...(reason ? { reason } : {}),
+      ...(provenUnsentCatch ? { sent: false } : {}),
     };
   } finally {
     activeJobs.delete(id);

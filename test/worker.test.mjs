@@ -742,13 +742,15 @@ test('worker classifies Chrome error pages, proxy/network errors, login redirect
 
   // 2. executeScript rejects on error page / proxy / auth (even with query noise) / closed tab / generic scripting error (including TypeError reading 'proxy')
   for (const [id, errFactory, expected] of [
-    ['c-frame-err', () => new Error('Frame with ID 0 is showing error page.'), { code: 'otter_network_error', reason: 'chrome_error_page' }],
-    ['c-chrome-err-access', () => new Error('Cannot access contents of url "chrome-error://chromewebdata/". Extension manifest must request permission.'), { code: 'otter_network_error', reason: 'chrome_error_page' }],
-    ['c-proxy', () => new Error('net::ERR_PROXY_CONNECTION_FAILED'), { code: 'otter_network_error', reason: 'proxy_or_network_error' }],
-    ['c-auth', () => new Error('Cannot access contents of url "https://accounts.google.com/o/oauth2/auth?err_code=1&proxy=0". Extension manifest must request permission.'), { code: 'otter_login' }],
-    ['c-closed', () => new Error('No tab with id: 42.'), { code: 'otter_unavailable', reason: 'tab_closed' }],
-    ['c-proxy-prop', () => new TypeError("Cannot read properties of undefined (reading 'proxy')"), { code: 'otter_interface', reason: 'script_injection_failed' }],
-    ['c-generic', () => new Error('Unexpected scripting error'), { code: 'otter_interface', reason: 'script_injection_failed' }],
+    ['c-frame-err', () => new Error('Frame with ID 0 is showing error page.'), { code: 'otter_network_error', reason: 'chrome_error_page', sent: false }],
+    ['c-chrome-err-access', () => new Error('Cannot access contents of url "chrome-error://chromewebdata/". Extension manifest must request permission.'), { code: 'otter_network_error', reason: 'chrome_error_page', sent: false }],
+    ['c-proxy', () => new Error('net::ERR_PROXY_CONNECTION_FAILED'), { code: 'otter_network_error', reason: 'proxy_or_network_error', sent: false }],
+    ['c-auth', () => new Error('Cannot access contents of url "https://accounts.google.com/o/oauth2/auth?err_code=1&proxy=0". Extension manifest must request permission.'), { code: 'otter_login', sent: false }],
+    ['c-closed', () => new Error('No tab with id: 42.'), { code: 'otter_unavailable', reason: 'tab_closed', sent: false }],
+    // An injection that failed for an unknown reason may have run up to the click: never "not sent".
+    ['c-proxy-prop', () => new TypeError("Cannot read properties of undefined (reading 'proxy')"), { code: 'otter_read_lost', reason: 'script_injection_failed' }],
+    ['c-generic', () => new Error('Unexpected scripting error'), { code: 'otter_read_lost', reason: 'script_injection_failed' }],
+    ['c-frame-removed', () => new Error('Frame with ID 0 was removed.'), { code: 'otter_read_lost', reason: 'frame_removed' }],
   ]) {
     const removedBefore = removed.length;
     const reply = await runCase(id, 'https://otter.ai/otter-chat', async () => { throw errFactory(); });
@@ -761,6 +763,15 @@ test('worker classifies Chrome error pages, proxy/network errors, login redirect
   assert.deepEqual(composerReply, { type: 'error', id: 'c-comp', code: 'otter_interface', reason: 'composer_not_found', sent: false });
   const badReasonReply = await runCase('c-bad-reason', 'https://otter.ai/otter-chat', async () => [{ result: { code: 'otter_interface', reason: 'untrusted_arbitrary_reason' } }]);
   assert.deepEqual(badReasonReply, { type: 'error', id: 'c-bad-reason', code: 'otter_interface', sent: false });
+  // A lost script result (page navigated after Send) is not proof that the prompt was unsent.
+  let lostRuns = 0;
+  const lostReply = await runCase('c-lost', 'https://otter.ai/otter-chat', async ({ func }) => {
+    if (func.name !== 'runInOtter') return [{ result: null }];
+    lostRuns++;
+    return [{}];
+  });
+  assert.deepEqual(lostReply, { type: 'error', id: 'c-lost', code: 'otter_answer' });
+  assert.equal(lostRuns, 1, 'a lost result never leads to a second runInOtter');
 
   // 4. Error AFTER submitted=true becomes otter_read_lost (never 'NOT sent' otter_network_error)
   currentTabUrl = 'https://otter.ai/otter-chat';
