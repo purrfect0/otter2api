@@ -27,12 +27,15 @@ process.on('unhandledRejection', (reason, promise) => {
 
 try {
   const settings = await loadSettings();
+  // PORT lets a second copy run side by side (for example a staging check) without editing settings.
+  const port = process.env.PORT ? Number(process.env.PORT) : settings.port;
   const gateway = createGateway({
     ...settings,
     jobsDir: fileURLToPath(new URL('jobs/', runtime)),
     onJobError: () => log('ERROR', 'Background job storage could not be read or written. Check .runtime/jobs.'),
+    onLog: (level, message) => log(level, message),
   });
-  const address = await gateway.listen(settings.port);
+  const address = await gateway.listen(port);
   log('INFO', `Otter2API listening at http://${address.address}:${address.port}`);
   async function stop() {
     log('INFO', 'Shutting down gracefully...');

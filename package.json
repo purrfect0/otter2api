@@ -1,6 +1,6 @@
 {
   "name": "otter2api",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "description": "A local MCP and HTTP bridge for Otter Work",
   "private": true,
   "type": "module",

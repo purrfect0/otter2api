@@ -52,6 +52,7 @@ const ALLOWED_FILES = new Set([
   'test/headless-browser.test.mjs',
   'test/jobs.test.mjs',
   'test/mcp.test.mjs',
+  'test/queue-recovery.test.mjs',
   'test/otter.test.mjs',
   'test/uploads.test.mjs',
   'test/windows-config.test.mjs',

@@ -487,7 +487,7 @@ test('rejects reasoning_effort input, loads legacy effort records, blocks unsubm
   assert.equal(cappedCmd.timeout_ms, 600_000);
 });
 
-test('concurrent fetch_thread runs alongside active jobs, browser_busy includes context, and zombie worker ack timeout marks submitted false', async t => {
+test('concurrent fetch_thread runs alongside active jobs, browser_busy includes context, and a zombie worker ack timeout is not called unsent', async t => {
   const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-concurrent-ack-'));
   t.after(() => rm(jobsDir, { recursive: true, force: true }));
   const gateway = await start(t, { jobsDir, ackTimeoutMs: 60 });
@@ -546,7 +546,9 @@ test('concurrent fetch_thread runs alongside active jobs, browser_busy includes 
   const failedZombie = await gateway.status(queuedJob.job_id, 1000);
   assert.equal(failedZombie.status, 'failed');
   assert.equal(failedZombie.error.code, 'browser_disconnected');
-  assert.equal(failedZombie.submitted, false);
+  // The silent worker may still act on the run, so the gateway must not claim it was never sent.
+  assert.equal(failedZombie.submitted, undefined);
+  assert.equal(failedZombie.next_action, 'check_history');
 });
 
 test('parallel worker runs up to max_concurrency jobs across agents, serializes shared conversations, and isolates slot timeouts', async t => {

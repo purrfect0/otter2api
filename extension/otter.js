@@ -117,12 +117,19 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
       visible(heading) && /^let['’]s take a swim through your notes\.?$/i.test(heading.textContent.trim()));
   }
 
-  function savedChatFailure(fallback) {
+  async function savedChatFailure(fallback) {
     const empty = atNewChat() || (atExpectedChat() && showsEmptyChat());
-    return { code: empty ? 'otter_thread_empty' : fallback };
+    if (!empty) return { code: fallback };
+    // A slow tab can show the new-chat screen for a chat that has history. Ask the history API
+    // before declaring the chat empty, so the agent does not abandon a live conversation.
+    if (expectedThread) {
+      const messages = await fetchHistory(expectedThread, 5_000);
+      if (Array.isArray(messages) && messages.length > 0) return { code: 'otter_thread_unavailable', reason: 'thread_not_rendered' };
+    }
+    return { code: 'otter_thread_empty' };
   }
 
-  if (!atExpectedChat()) return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface', reason: 'unexpected_chat_url' };
+  if (!atExpectedChat()) return thread ? await savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface', reason: 'unexpected_chat_url' };
 
   if (prompt === null) {
     const readBy = Math.min(deadline, Date.now() + 25_000);
@@ -212,7 +219,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
     if (result) return result;
     return lastPendingCode === 'otter_thread_generating'
       ? { code: 'otter_thread_generating' }
-      : savedChatFailure(lastPendingCode ?? 'otter_thread_pending');
+      : await savedChatFailure(lastPendingCode ?? 'otter_thread_pending');
   }
 
   const idleThread = () => !thread || (atExpectedChat() && !button(root(), 'Stop streaming') &&
@@ -228,7 +235,7 @@ export async function runInOtter(prompt, deadline, thread = null, runId, options
   }, prepareBy);
   if (!initial) {
     if (thread && atExpectedChat() && button(root(), 'Stop streaming')) return { code: 'otter_thread_busy' };
-    return thread ? savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface', reason: 'composer_not_found' };
+    return thread ? await savedChatFailure('otter_thread_unavailable') : { code: 'otter_interface', reason: 'composer_not_found' };
   }
 
   const selected = toggle => {

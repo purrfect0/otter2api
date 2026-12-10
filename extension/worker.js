@@ -61,6 +61,7 @@ const ALLOWED_REASONS = new Set([
   'upload_not_started',
   'upload_partial_limit',
   'upload_timeout',
+  'thread_not_rendered',
 ]);
 const RECOVERY_REASONS = new Set([
   'page_not_loaded',

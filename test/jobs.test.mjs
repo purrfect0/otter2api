@@ -102,7 +102,7 @@ test('evicts oldest terminal records at maxStored instead of throwing queue_full
   assert.equal(jobs.runningCount(), 3, 'multiple anonymous jobs without conversation_key run concurrently');
 });
 
-test('serializes turns per conversation_key while dispatching other agents in fair round-robin order', async t => {
+test('serializes turns per conversation_key and dispatches the oldest runnable submission first', async t => {
   const jobs = createJobStore(temporaryStore(t));
   const urlA = 'https://otter.ai/otter-chat?threadUUID=11111111-1111-4111-8111-111111111111';
   const urlB = 'https://otter.ai/otter-chat?threadUUID=22222222-2222-4222-8222-222222222222';
@@ -139,13 +139,13 @@ test('serializes turns per conversation_key while dispatching other agents in fa
 
   const d1 = jobs.submit({ prompt: 'D1', source_urls: [], conversation_key: 'antigravity:azs' }).job;
   const run4 = jobs.takeNext();
-  assert.equal(run4.job_id, d1.job_id, 'new agent lane runs ahead of lanes that already ran');
+  assert.equal(run4.job_id, a2.job_id, 'a waiting follow-up is not overtaken by a newer topic');
+  assert.equal(run4.otter_thread_url, urlA);
   const run5 = jobs.takeNext();
-  assert.equal(run5.job_id, a2.job_id);
-  assert.equal(run5.otter_thread_url, urlA);
+  assert.equal(run5.job_id, b2.job_id);
+  assert.equal(run5.otter_thread_url, urlB);
   const run6 = jobs.takeNext();
-  assert.equal(run6.job_id, b2.job_id);
-  assert.equal(run6.otter_thread_url, urlB);
+  assert.equal(run6.job_id, d1.job_id);
   assert.equal(a3.status, 'queued');
 });
 

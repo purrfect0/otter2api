@@ -181,6 +181,42 @@ test('a saved link showing the empty-chat welcome cannot be used to read or send
   assert.equal((await run('Follow up')).code, 'otter_thread_empty');
 });
 
+test('a saved chat that has history but renders the welcome screen is reported as not rendered, not empty', async () => {
+  const thread = 'https://otter.ai/otter-chat?threadUUID=05d9e381-aa52-496d-b60e-1de408413804';
+  const visible = { getClientRects: () => [1] };
+  const editor = { ...visible, focus: () => assert.fail('must not type into an unrendered chat') };
+  const control = label => ({ ...visible, getAttribute: () => label });
+  const send = { ...control('Send message'), disabled: true, click: () => assert.fail('must not send') };
+  const heading = { ...visible, textContent: "Let's take a swim through your notes." };
+  const main = {
+    querySelector: () => editor,
+    querySelectorAll: selector => (selector.startsWith('h1') ? [heading] : selector.startsWith('[class~') ? [] : [send, control('New chat')]),
+  };
+  let clock = 0;
+  let history = [{ type: 'bot_query', uuid: 'q1', text: 'Turn 1', created_at: 1 }, { type: 'bot_response', query_message_uuid: 'q1', finished: true, text: 'Answer 1', created_at: 2 }];
+  const requested = [];
+  const context = createContext({
+    thread, location: new URL(thread), URL,
+    document: { readyState: 'complete', querySelector: () => main },
+    Date: { now: () => clock },
+    setTimeout: callback => { clock += 240; callback(); },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    fetch: async url => {
+      requested.push(String(url));
+      return { ok: true, json: async () => ({ messages_history: { messages: history } }) };
+    },
+  });
+  const run = () => {
+    clock = 0;
+    return runInContext(`(${runInOtter.toString()})('Follow up', 30000, thread, 'run')`, context);
+  };
+  // Objects come from another vm realm; compare plain copies.
+  assert.deepEqual({ ...await run() }, { code: 'otter_thread_unavailable', reason: 'thread_not_rendered' });
+  assert.ok(requested.some(url => url.includes('thread_uuid=05d9e381-aa52-496d-b60e-1de408413804')));
+  history = [];
+  assert.deepEqual({ ...await run() }, { code: 'otter_thread_empty' }, 'a chat without history is still empty');
+});
+
 test('main-effort.js always injects reasoning_effort max and extracts UUID variants', async () => {
   const effortScript = readFileSync(new URL('../extension/main-effort.js', import.meta.url), 'utf8');
   const sent = [];

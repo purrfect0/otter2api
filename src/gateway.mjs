@@ -15,6 +15,13 @@ import { cleanupUploadStage, readStagedChunk, stageFiles } from './uploads.mjs';
 
 const LOOPBACK = '127.0.0.1';
 const MAX_BODY = 256 * 1024;
+// Recovery reads share the worker's read pool with agents' otter_fetch_thread calls.
+const MAX_RECOVERY_READS = 2;
+// Recovering turns no longer hold a browser tab, but Otter may still be generating them.
+const RECOVERY_EXTRA_SLOTS = 2;
+const RECOVERY_TICK_MS = 5_000;
+// The browser starts its own deadline after the gateway does; give its final answer time to arrive.
+const runGraceMs = deadlineMs => Math.min(30_000, Math.round(deadlineMs / 30));
 const errors = {
   browser_offline: [503, 'The browser worker is offline. Open Chromium with the Otter2API extension enabled, or start headless mode with Start-Headless.cmd.'],
   browser_busy: [409, 'The browser worker is finishing a previous Otter task.'],
@@ -71,6 +78,7 @@ const errorReasons = {
   upload_not_started: [['otter_upload_failed'], 'Otter file upload did not start within 12s'],
   upload_partial_limit: [['otter_upload_failed'], 'Otter accepted fewer files than attached (often the ~10-file cumulative limit per chat — rotate conversation_key with -r2 and retry)'],
   upload_timeout: [['otter_upload_failed'], 'file upload timed out before Otter finished processing (if reusing a chat with prior files, rotate conversation_key with -r2)'],
+  thread_not_rendered: [['otter_thread_unavailable'], 'the saved chat has history but did not render in this tab; the message was not sent'],
 };
 
 function failure(code, reason) {
@@ -79,7 +87,9 @@ function failure(code, reason) {
   const entry = typeof reason === 'string' && Object.hasOwn(errorReasons, reason) ? errorReasons[reason] : null;
   const detail = entry && entry[0].includes(known) ? entry[1] : null;
   const combined = detail ? `${message} (${detail})` : message;
-  return new GatewayError(status, known, combined.length > 500 ? `${combined.slice(0, 497)}...` : combined);
+  const error = new GatewayError(status, known, combined.length > 500 ? `${combined.slice(0, 497)}...` : combined);
+  if (detail) error.reason = reason;
+  return error;
 }
 
 function equals(input, expected) {
@@ -127,12 +137,14 @@ async function readBody(req) {
 
 export function createGateway({
   apiToken, workerToken, workerOrigin, timeoutMs = 240_000, jobTimeoutMs = JOB_TIMEOUT_MS, ackTimeoutMs = 20_000, jobsDir, onJobError = () => {},
+  onLog = () => {}, recoveryTickMs = RECOVERY_TICK_MS, storeOptions = {},
 }) {
   const MAX_CONCURRENT_READS = 8;
   const wsServer = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
   const activeRuns = new Map();
   const dispatchTasks = new Set();
   const pendingReads = new Map();
+  const recoveryReads = new Set();
   let worker = null;
   let workerSupportsThreads = false;
   let workerSupportsProgress = false;
@@ -142,8 +154,14 @@ export function createGateway({
   let workerMaxConcurrency = 1;
   let workerMaxTimeoutMs = LEGACY_JOB_TIMEOUT_MS;
   let lastWorkerActivityMs = 0;
+  // Becomes true once a worker that can read chat history in parallel has connected; only then
+  // can a timed-out turn be recovered without taking a generation slot.
+  let recoveryCapable = false;
   let jobs;
   let maintenance;
+  let recoveryTimer;
+  let deferredPump;
+  let deferredPumpAt = Infinity;
   let storeFailed = false;
   let closing = false;
   let closePromise;
@@ -173,9 +191,18 @@ export function createGateway({
   function pump() {
     if (closing || !jobs || storeFailed || worker?.readyState !== WebSocket.OPEN) return;
     while (activeRuns.size < workerMaxConcurrency) {
+      let recovering = 0;
+      try { recovering = jobs.recoveringCount(); } catch { reportStoreError(); return; }
+      // Turns being recovered may still generate on Otter's side, so they borrow capacity, but
+      // never more than leaves two live slots: a lost turn must not stall the whole queue.
+      const limit = Math.max(Math.min(2, workerMaxConcurrency), workerMaxConcurrency + RECOVERY_EXTRA_SLOTS - recovering);
+      if (activeRuns.size >= limit) return;
       let next;
       try { next = jobs.takeNext(); } catch { reportStoreError(); return; }
-      if (!next) return;
+      if (!next) {
+        scheduleDeferredPump();
+        return;
+      }
 
       const task = (async () => {
         let result;
@@ -198,17 +225,99 @@ export function createGateway({
           });
           if (!result.url) throw failure('otter_thread_url');
         } catch (error) {
+          // On shutdown the job stays `running`; the next start recovers or settles it.
+          if (closing) return;
           const detail = error instanceof GatewayError ? error : failure('otter_answer');
-          jobs.fail(next, { code: detail.code, message: detail.message });
+          const outcome = jobs.settleFailure(next.job_id, {
+            code: detail.code, message: detail.message, ...(detail.reason ? { reason: detail.reason } : {}),
+          }, { recover: recoveryCapable });
+          if (outcome === 'recovering') {
+            onLog('INFO', `Job ${next.job_id} ended with ${detail.code} after submission; recovering the answer from the Otter chat.`);
+            scheduleRecovery();
+          } else if (outcome === 'requeued') {
+            scheduleDeferredPump();
+          }
           return;
         }
         if (result.queryUuid) jobs.markSubmitted(next.job_id, result.queryUuid);
+        const storedUuid = jobs.lookupForThreadRead(next.job_id).query_message_uuid;
+        if (result.queryUuid && storedUuid && result.queryUuid !== storedUuid) {
+          onLog('WARN', `Job ${next.job_id}: the captured answer reports message ${result.queryUuid}, but the job was sent as ${storedUuid}.`);
+        }
         jobs.complete(next, { answer: result.content, otter_thread_url: result.url });
       })().catch(reportStoreError).finally(() => {
         dispatchTasks.delete(task);
         pump();
       });
       dispatchTasks.add(task);
+    }
+  }
+
+  function scheduleDeferredPump() {
+    if (closing || !jobs || storeFailed) return;
+    let delay;
+    try { delay = jobs.nextDispatchDelay(); } catch { return; }
+    if (delay === undefined) return;
+    const target = Date.now() + Math.max(50, delay + 10);
+    // Keep an existing timer unless the new retry is due earlier.
+    if (deferredPump && deferredPumpAt <= target) return;
+    clearTimeout(deferredPump);
+    deferredPumpAt = target;
+    deferredPump = setTimeout(() => {
+      deferredPump = undefined;
+      deferredPumpAt = Infinity;
+      pump();
+    }, target - Date.now());
+    deferredPump.unref?.();
+  }
+
+  function scheduleRecovery(delay = 0) {
+    if (closing) return;
+    setTimeout(recoverDue, delay).unref?.();
+  }
+
+  function recoverDue() {
+    if (closing || !jobs || storeFailed || !recoveryCapable) return;
+    if (worker?.readyState !== WebSocket.OPEN || !workerSupportsConcurrentReads) return;
+    let due;
+    try {
+      jobs.maintain();
+      due = jobs.dueRecoveries(MAX_RECOVERY_READS - recoveryReads.size);
+    } catch { reportStoreError(); return; }
+    for (const item of due) {
+      if (recoveryReads.has(item.job_id) || recoveryReads.size >= MAX_RECOVERY_READS) continue;
+      if (pendingReads.size >= MAX_CONCURRENT_READS) break;
+      recoveryReads.add(item.job_id);
+      jobs.trackRecoveryRead(item.job_id, true);
+      void (async () => {
+        try {
+          // Only the exact message id is used: a prompt hash could match an older identical turn.
+          const result = await runRead(new AbortController().signal, {
+            thread: item.otter_thread_url,
+            queryMessageUuid: item.query_message_uuid,
+          });
+          if (closing) return;
+          if (result.matchedTurn && jobs.completeRecovery(item.job_id, { answer: result.content, otter_thread_url: result.url })) {
+            onLog('INFO', `Job ${item.job_id} recovered from the Otter chat.`);
+          } else {
+            jobs.rescheduleRecovery(item.job_id);
+          }
+        } catch (error) {
+          if (closing) return;
+          const code = error instanceof GatewayError ? error.code : 'otter_answer';
+          if (code === 'otter_remote_error' || code === 'otter_blocked') {
+            const detail = failure(code);
+            jobs.failRecovery(item.job_id, { code: detail.code, message: detail.message });
+          } else {
+            const transient = code.startsWith('browser_') || code === 'otter_login' || code === 'otter_read_lost';
+            jobs.rescheduleRecovery(item.job_id, { transient });
+          }
+        } finally {
+          recoveryReads.delete(item.job_id);
+          jobs.trackRecoveryRead(item.job_id, false);
+          pump();
+        }
+      })().catch(reportStoreError);
     }
   }
 
@@ -260,10 +369,11 @@ export function createGateway({
       const abort = () => cancel('client_cancelled', { recycleSocket: !workerSupportsConcurrentReads && activeRuns.size <= 1 });
       const timer = setTimeout(
         () => cancel('otter_timeout', { recycleSocket: !workerSupportsConcurrentReads && activeRuns.size <= 1 }),
-        deadlineMs,
+        deadlineMs + runGraceMs(deadlineMs),
       );
-      const effectiveAckMs = Math.min(deadlineMs, ackTimeoutMs);
-      const ackTimer = prompt !== undefined && workerSupportsProgress && ackTimeoutMs > 0
+      const effectiveAckMs = ackTimeoutMs;
+      // An acknowledgement window as long as the run itself adds nothing: the run deadline decides.
+      const ackTimer = prompt !== undefined && workerSupportsProgress && ackTimeoutMs > 0 && ackTimeoutMs < deadlineMs
         ? setTimeout(() => {
             const workerSilent = Date.now() - lastWorkerActivityMs >= effectiveAckMs;
             cancel('browser_disconnected', { recycleSocket: workerSilent || activeRuns.size <= 1 });
@@ -410,8 +520,10 @@ export function createGateway({
         workerMaxTimeoutMs = Number.isInteger(msg.max_timeout_ms) && msg.max_timeout_ms >= LEGACY_JOB_TIMEOUT_MS
           ? Math.min(msg.max_timeout_ms, JOB_TIMEOUT_MS)
           : (workerSupportsProgress ? 600_000 : LEGACY_JOB_TIMEOUT_MS);
+        if (workerSupportsConcurrentReads) recoveryCapable = true;
         send(socket, { type: 'ready' });
         pump();
+        scheduleRecovery();
         return;
       }
       lastWorkerActivityMs = Date.now();
@@ -504,7 +616,11 @@ export function createGateway({
           active_jobs: activeRuns.size,
           max_concurrency: connected ? workerMaxConcurrency : 0,
           queued_jobs: jobs && !storeFailed ? jobs.queuedCount() : null,
-          ...(jobs && !storeFailed ? { stored_jobs: jobs.storedCount() } : {}),
+          ...(jobs && !storeFailed ? {
+            recovering_jobs: jobs.recoveringCount(),
+            stored_jobs: jobs.storedCount(),
+            ...(jobs.quarantinedCount() ? { quarantined_records: jobs.quarantinedCount() } : {}),
+          } : {}),
         });
       }
       if (req.method === 'GET' && req.url === '/v1/models') {
@@ -558,6 +674,7 @@ export function createGateway({
         let thread;
         let queryMessageUuid;
         let promptSha256;
+        let recoveringJob = false;
         if (thread_uuid) {
           thread = `https://otter.ai/otter-chat?threadUUID=${thread_uuid.toLowerCase()}`;
         } else {
@@ -565,7 +682,10 @@ export function createGateway({
           if (meta.submitted === false) throw failure('otter_not_submitted');
           thread = meta.otter_thread_url;
           queryMessageUuid = meta.query_message_uuid;
-          promptSha256 = meta.fingerprint;
+          recoveringJob = meta.status === 'recovering';
+          // A recovering turn may only be settled by its exact message id: a prompt hash could
+          // match an earlier identical turn of the same chat.
+          promptSha256 = recoveringJob ? undefined : meta.prompt_sha256;
         }
         if (!thread) throw failure('otter_thread_missing');
         const readThread = workerSupportsConcurrentReads ? runRead : (sig, opts) => run(undefined, sig, opts);
@@ -575,9 +695,13 @@ export function createGateway({
           promptSha256,
           deadlineMs: THREAD_READ_TIMEOUT_MS,
         });
+        // A manual read that matched the exact turn also settles automatic recovery.
+        if (recoveringJob && result.matchedTurn && queryMessageUuid) {
+          await useStore(store => store.completeRecovery(job_id, { answer: result.content, otter_thread_url: result.url }));
+        }
         return json(res, 200, {
           scope: result.matchedTurn ? 'matched_job_turn' : 'latest_in_thread',
-          ...(job_id ? { job_id } : {}),
+          ...(job_id ? { job_id, matches_job: result.matchedTurn === true } : {}),
           otter_thread_url: result.url,
           answer: result.content,
         });
@@ -649,11 +773,16 @@ export function createGateway({
         server.off('error', reject);
         if (jobsDir) {
           try {
-            jobs = createJobStore(jobsDir);
+            jobs = createJobStore(jobsDir, {
+              ...storeOptions,
+              onQuarantine: name => onLog('WARN', `Unreadable job record ${name} was moved aside as ${name}.quarantine.`),
+              onLaneReleased: () => queueMicrotask(pump),
+            });
             maintenance = setInterval(() => {
               if (storeFailed) return;
               try { jobs.maintain(); } catch { reportStoreError(); }
             }, 60_000).unref();
+            recoveryTimer = setInterval(recoverDue, recoveryTickMs).unref();
           } catch { reportStoreError(); }
         }
         resolve(server.address());
@@ -663,6 +792,8 @@ export function createGateway({
       if (!closePromise) {
         closing = true;
         clearInterval(maintenance);
+        clearInterval(recoveryTimer);
+        clearTimeout(deferredPump);
         for (const activeJob of [...activeRuns.values()]) activeJob.finish(failure('browser_disconnected'));
         for (const read of [...pendingReads.values()]) read.finish(failure('browser_disconnected'));
         const socketsClosed = new Promise(resolve => {

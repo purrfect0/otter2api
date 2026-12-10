@@ -37,7 +37,7 @@ serveStdio(() => {
 
   server.registerTool('otter_submit', {
     title: 'Submit an Otter task',
-    description: 'Queue a task in Otter2API and return its job ID. Allowed parameters ONLY: prompt, context, conversation_key, files, request_id (do not pass effort or reasoning_effort; max reasoning effort is enforced automatically in the browser extension). Up to 4 independent conversations run in parallel; turns sharing a conversation_key serialize automatically. Use lowercase agent:project for conversation_key. Attach up to 10 absolute local file paths via files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each, 100 MiB total; note Otter enforces ~10 files cumulative per chat across turns — rotate conversation_key with -r2 before exceeding 10). Follow with otter_status.',
+    description: 'Queue a task in Otter2API and return its job ID. Allowed parameters ONLY: prompt, context, conversation_key, files, request_id (do not pass effort or reasoning_effort; max reasoning effort is enforced automatically in the browser extension). Up to 4 independent conversations run in parallel, oldest submission first; turns sharing a conversation_key serialize automatically. Resubmitting the same prompt to the same conversation_key while it is still pending returns the existing job (deduplicated: true). Use lowercase agent:project for conversation_key. Attach up to 10 absolute local file paths via files (PNG/JPG/JPEG/WEBP/PDF/DOCX/PPTX/XLSX/CSV/TXT/MD, <=25 MiB each, 100 MiB total; note Otter enforces ~10 files cumulative per chat across turns — rotate conversation_key with -r2 before exceeding 10). Follow with otter_status.',
     inputSchema: submitSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async (submission, ctx) => {
@@ -50,7 +50,7 @@ serveStdio(() => {
 
   server.registerTool('otter_status', {
     title: 'Check an Otter task',
-    description: 'Return job state, queue_position/blocked_by_conversation/blocking_job_id while queued (when blocked_by_conversation is true, inspect blocking_job_id before assuming the earlier turn vanished), observed phase, last_progress_at, and result when available. While queued or running, keep checking the same job_id. Use wait_ms up to 25000 per call. After timeout, call otter_fetch_thread to inspect the latest answer in the associated chat before submitting again.',
+    description: 'Return job state, queue_position/blocked_by_conversation/blocking_job_id while queued, observed phase, last_progress_at, result when available, and next_action (wait | review | fetch_thread | resubmit_safe | rotate_chat | check_history). While status is queued or running, keep checking the same job_id with wait_ms up to 25000 per call. phase "recovering" means the turn was sent but the browser stopped watching it (timeout or restart): the gateway is re-reading that exact turn from the Otter chat by itself for up to 45 minutes, so do NOT resubmit. Follow next_action after a failure.',
     inputSchema: statusInputSchema,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ job_id, wait_ms }, ctx) => {
