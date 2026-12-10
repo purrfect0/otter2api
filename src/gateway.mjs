@@ -20,6 +20,14 @@ const MAX_RECOVERY_READS = 2;
 // Recovering turns no longer hold a browser tab, but Otter may still be generating them.
 const RECOVERY_EXTRA_SLOTS = 2;
 const RECOVERY_TICK_MS = 5_000;
+// Circuit breaker: repeated pre-send failures of the browser session (VPN drop, Work not
+// selectable, login lost) pause dispatch instead of failing every queued job within seconds.
+const BREAKER_CODES = new Set([
+  'otter_work_unavailable', 'otter_unavailable', 'otter_network_error', 'otter_interface', 'otter_classic_shell', 'otter_login',
+]);
+const BREAKER_THRESHOLD = 3;
+const BREAKER_WINDOW_MS = 120_000;
+const BREAKER_PAUSES_MS = [60_000, 120_000, 300_000];
 // The browser starts its own deadline after the gateway does; give its final answer time to arrive.
 const runGraceMs = deadlineMs => Math.min(30_000, Math.round(deadlineMs / 30));
 const errors = {
@@ -137,7 +145,8 @@ async function readBody(req) {
 
 export function createGateway({
   apiToken, workerToken, workerOrigin, timeoutMs = 240_000, jobTimeoutMs = JOB_TIMEOUT_MS, ackTimeoutMs = 20_000, jobsDir, onJobError = () => {},
-  onLog = () => {}, recoveryTickMs = RECOVERY_TICK_MS, storeOptions = {},
+  onLog = () => {}, recoveryTickMs = RECOVERY_TICK_MS, storeOptions = {}, breakerPausesMs = BREAKER_PAUSES_MS,
+  breakerThreshold = BREAKER_THRESHOLD,
 }) {
   const MAX_CONCURRENT_READS = 8;
   const wsServer = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
@@ -162,6 +171,7 @@ export function createGateway({
   let recoveryTimer;
   let deferredPump;
   let deferredPumpAt = Infinity;
+  const breaker = { failures: [], open: false, level: 0, pausedUntil: 0, probeJob: undefined, reason: undefined, timer: undefined };
   let storeFailed = false;
   let closing = false;
   let closePromise;
@@ -188,9 +198,55 @@ export function createGateway({
     }
   }
 
+  function resetBreaker(why) {
+    if (breaker.open) onLog('INFO', `Dispatch resumed (${why}).`);
+    clearTimeout(breaker.timer);
+    Object.assign(breaker, { failures: [], open: false, level: 0, pausedUntil: 0, probeJob: undefined, reason: undefined, timer: undefined });
+  }
+
+  function tripBreaker(code) {
+    const pause = breakerPausesMs[Math.min(breaker.level, breakerPausesMs.length - 1)];
+    breaker.level++;
+    breaker.open = true;
+    breaker.reason = code;
+    breaker.probeJob = undefined;
+    breaker.pausedUntil = Date.now() + pause;
+    onLog('WARN', `Dispatch paused for ${Math.round(pause / 1000)} s after repeated ${code} failures; one probe job runs next.`);
+    clearTimeout(breaker.timer);
+    breaker.timer = setTimeout(() => { breaker.timer = undefined; pump(); }, pause + 10);
+    breaker.timer.unref?.();
+  }
+
+  /** Records a pre-send browser failure; returns true when dispatch is (now) paused. */
+  function recordBreakerFailure(code, jobId) {
+    const timestamp = Date.now();
+    if (breaker.open) {
+      // The probe failed the same way: pause longer. Other in-flight jobs only wait.
+      if (breaker.probeJob === jobId) tripBreaker(code);
+      return true;
+    }
+    breaker.failures = breaker.failures.filter(time => timestamp - time < BREAKER_WINDOW_MS);
+    breaker.failures.push(timestamp);
+    if (breaker.failures.length >= breakerThreshold) {
+      tripBreaker(code);
+      return true;
+    }
+    return false;
+  }
+
+  function breakerSuccess() {
+    const wasOpen = breaker.open;
+    if (wasOpen || breaker.failures.length) resetBreaker('the browser sent a message again');
+    if (wasOpen) queueMicrotask(pump);
+  }
+
   function pump() {
     if (closing || !jobs || storeFailed || worker?.readyState !== WebSocket.OPEN) return;
     while (activeRuns.size < workerMaxConcurrency) {
+      if (breaker.open) {
+        // While paused nothing runs; afterwards exactly one probe runs until it sends or fails.
+        if (Date.now() < breaker.pausedUntil || breaker.probeJob) return;
+      }
       let recovering = 0;
       try { recovering = jobs.recoveringCount(); } catch { reportStoreError(); return; }
       // Turns being recovered may still generate on Otter's side, so they borrow capacity, but
@@ -203,6 +259,7 @@ export function createGateway({
         scheduleDeferredPump();
         return;
       }
+      if (breaker.open) breaker.probeJob = next.job_id;
 
       const task = (async () => {
         let result;
@@ -221,16 +278,28 @@ export function createGateway({
             stageId: next.upload_stage_id,
             onThread: url => jobs.linkThread(next.job_id, url),
             onProgress: phase => jobs.reportProgress(next.job_id, phase),
-            onSubmitted: queryUuid => jobs.markSubmitted(next.job_id, queryUuid),
+            onSubmitted: queryUuid => {
+              jobs.markSubmitted(next.job_id, queryUuid);
+              breakerSuccess();
+            },
           });
           if (!result.url) throw failure('otter_thread_url');
         } catch (error) {
           // On shutdown the job stays `running`; the next start recovers or settles it.
           if (closing) return;
           const detail = error instanceof GatewayError ? error : failure('otter_answer');
+          const sent = jobs.lookupForThreadRead(next.job_id).submitted === true;
+          let requeueMs;
+          if (BREAKER_CODES.has(detail.code) && !sent) {
+            // Jobs that fail while the session is broken go back to the queue and wait for the probe.
+            if (recordBreakerFailure(detail.code, next.job_id)) requeueMs = Math.max(1_000, breaker.pausedUntil - Date.now());
+          } else if (breaker.open && breaker.probeJob === next.job_id) {
+            resetBreaker(`probe ended with ${detail.code}`);
+          }
           const outcome = jobs.settleFailure(next.job_id, {
             code: detail.code, message: detail.message, ...(detail.reason ? { reason: detail.reason } : {}),
-          }, { recover: recoveryCapable });
+          }, { recover: recoveryCapable, ...(requeueMs ? { requeueMs } : {}) });
+          if (breaker.probeJob === next.job_id && outcome !== 'requeued') breaker.probeJob = undefined;
           if (outcome === 'recovering') {
             onLog('INFO', `Job ${next.job_id} ended with ${detail.code} after submission; recovering the answer from the Otter chat.`);
             scheduleRecovery();
@@ -245,6 +314,7 @@ export function createGateway({
           onLog('WARN', `Job ${next.job_id}: the captured answer reports message ${result.queryUuid}, but the job was sent as ${storedUuid}.`);
         }
         jobs.complete(next, { answer: result.content, otter_thread_url: result.url });
+        breakerSuccess();
       })().catch(reportStoreError).finally(() => {
         dispatchTasks.delete(task);
         pump();
@@ -512,6 +582,7 @@ export function createGateway({
         workerSupportsThreads = msg.supports_threads === true;
         workerSupportsProgress = msg.supports_progress === true;
         workerSupportsWork = msg.supports_work === true;
+        resetBreaker('a browser worker connected');
         workerSupportsConcurrentReads = msg.supports_concurrent_reads === true;
         workerSupportsFiles = msg.supports_files === true;
         workerMaxConcurrency = Number.isInteger(msg.max_concurrency) && msg.max_concurrency >= 1
@@ -616,6 +687,12 @@ export function createGateway({
           active_jobs: activeRuns.size,
           max_concurrency: connected ? workerMaxConcurrency : 0,
           queued_jobs: jobs && !storeFailed ? jobs.queuedCount() : null,
+          ...(breaker.open ? {
+            dispatch_paused: true,
+            pause_reason: breaker.reason,
+            resume_at: new Date(breaker.pausedUntil).toISOString(),
+            ...(breaker.probeJob ? { probe_job_id: breaker.probeJob } : {}),
+          } : {}),
           ...(jobs && !storeFailed ? {
             recovering_jobs: jobs.recoveringCount(),
             stored_jobs: jobs.storedCount(),

@@ -661,14 +661,15 @@ export function createJobStore(directory, {
      * moves to `recovering`; a provably unsent turn blocked by a busy chat is requeued; everything
      * else fails as before. Returns 'recovering' | 'requeued' | 'failed'.
      */
-    settleFailure(id, error, { recover = true } = {}) {
+    settleFailure(id, error, { recover = true, requeueMs } = {}) {
       const current = get(id);
       if (current.status !== 'running') return current.status;
       if (recover && RECOVERABLE_CODES.has(error.code) && canRecover(current)) {
         startRecovery(current, error);
         return 'recovering';
       }
-      const delay = requeueDelay(error);
+      // A forced requeue (dispatch pause) is only allowed for errors that prove the turn was not sent.
+      const delay = requeueMs !== undefined && NOT_SUBMITTED_CODES.has(error.code) ? requeueMs : requeueDelay(error);
       if (delay !== undefined && current.submitted !== true && (current.requeues ?? 0) < MAX_REQUEUES) {
         const timestamp = now();
         const {

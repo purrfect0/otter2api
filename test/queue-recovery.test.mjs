@@ -537,3 +537,40 @@ test('a manual otter_fetch_thread that matches the turn settles a recovering job
   assert.equal(done.status, 'ready_for_review');
   assert.equal(done.recovered, true);
 });
+
+test('repeated pre-send browser failures pause dispatch, run one probe, and resume on success', { timeout: 10_000 }, async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-breaker-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const logs = [];
+  const api = await startGateway(t, { jobsDir, breakerPausesMs: [300, 300], onLog: (level, message) => logs.push(message) });
+  const browser = await api.connect();
+  const jobs = [];
+  for (let i = 1; i <= 4; i++) jobs.push(await api.submit({ prompt: `Breaker job ${i}` }));
+  const runs = () => browser.inbound.filter(m => m.type === 'run');
+  await waitFor(() => runs().length === 4);
+  const byPrompt = text => runs().find(r => r.prompt.includes(text));
+  for (const i of [1, 2, 3, 4]) browser.send({ type: 'error', id: byPrompt(`Breaker job ${i}`).id, code: 'otter_work_unavailable' });
+  await waitFor(async () => (await api.status(jobs[3].job_id)).status === 'queued');
+  assert.equal((await api.status(jobs[0].job_id)).status, 'failed');
+  assert.equal((await api.status(jobs[1].job_id)).status, 'failed');
+  const third = await api.status(jobs[2].job_id);
+  assert.equal(third.status, 'queued', 'the job that tripped the pause waits instead of failing');
+  assert.equal(third.requeues, 1);
+  const health = await api.health();
+  assert.equal(health.dispatch_paused, true);
+  assert.equal(health.pause_reason, 'otter_work_unavailable');
+  jobs.push(await api.submit({ prompt: 'Breaker job 5' }));
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(runs().length, 4, 'nothing is dispatched while paused');
+  assert.ok(logs.some(line => /Dispatch paused/.test(line)));
+
+  await waitFor(() => runs().length === 5, 3_000);
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(runs().length, 5, 'exactly one probe runs after the pause');
+  const probe = runs()[4];
+  browser.send({ type: 'submitted', id: probe.id, query_message_uuid: queryUuid });
+  await waitFor(() => runs().length === 7, 3_000);
+  assert.equal((await api.status(jobs[2].job_id)).status, 'running');
+  assert.equal((await api.health()).dispatch_paused, undefined);
+  browser.send({ type: 'result', id: probe.id, text: 'Probe answer', thread_url: urlA });
+});

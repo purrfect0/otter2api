@@ -745,7 +745,8 @@ test('stages local files for POST /v1/jobs, streams chunks over WebSocket, clean
 test('maps otter_network_error and allowlisted diagnostic reasons into actionable error messages without interpolating arbitrary text', async t => {
   const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-neterr-gw-test-'));
   t.after(() => rm(jobsDir, { recursive: true, force: true }));
-  const gateway = await start(t, { jobsDir });
+  // This test replays many pre-send failures on purpose; the dispatch pause is tested separately.
+  const gateway = await start(t, { jobsDir, breakerThreshold: Infinity });
   const worker = await connectWorker(gateway, true, true);
 
   const runCase = async (prompt, errorPacket) => {
