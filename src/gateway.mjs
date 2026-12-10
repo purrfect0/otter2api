@@ -683,9 +683,9 @@ export function createGateway({
           thread = meta.otter_thread_url;
           queryMessageUuid = meta.query_message_uuid;
           recoveringJob = meta.status === 'recovering';
-          // A recovering turn may only be settled by its exact message id: a prompt hash could
-          // match an earlier identical turn of the same chat.
-          promptSha256 = recoveringJob ? undefined : meta.prompt_sha256;
+          // When the exact message id is known it is the only key: a prompt hash could match an
+          // earlier identical turn of the same chat. The hash serves only jobs without an id.
+          promptSha256 = queryMessageUuid ? undefined : meta.prompt_sha256;
         }
         if (!thread) throw failure('otter_thread_missing');
         const readThread = workerSupportsConcurrentReads ? runRead : (sig, opts) => run(undefined, sig, opts);

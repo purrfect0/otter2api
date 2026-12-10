@@ -325,6 +325,41 @@ test('a record from a newer version keeps its request_id as a terminal outcome',
   assert.ok(jobs.submit({ prompt: 'New' }).job.queue_position >= 1);
 });
 
+test('an uncertain failure holds the next turn of its conversation for two minutes', async t => {
+  const { jobs, clock } = clockStore(t);
+  const key = 'codex:hold';
+  jobs.submit({ prompt: 'Sent without id', conversation_key: key });
+  const follow = jobs.submit({ prompt: 'Next', conversation_key: key }).job;
+  const run = jobs.takeNext();
+  jobs.markSubmitted(run.job_id);
+  jobs.linkThread(run.job_id, urlA);
+  assert.equal(jobs.settleFailure(run.job_id, { code: 'otter_timeout', message: 'x' }), 'failed');
+  assert.equal(jobs.takeNext(), null, 'Otter may still be writing into the chat');
+  assert.ok((await jobs.status(follow.job_id, 0, signal())).not_before);
+  clock.value += 120_000;
+  assert.equal(jobs.takeNext().job_id, follow.job_id);
+
+  const other = 'codex:no-hold';
+  jobs.submit({ prompt: 'Unsent', conversation_key: other });
+  const after = jobs.submit({ prompt: 'After unsent', conversation_key: other }).job;
+  const unsent = jobs.takeNext();
+  jobs.settleFailure(unsent.job_id, { code: 'otter_unavailable', message: 'x' });
+  assert.equal(jobs.takeNext().job_id, after.job_id, 'a provably unsent failure frees the conversation at once');
+});
+
+test('an expired conversation head hands a fresh queue clock to the next turn', async t => {
+  const { jobs, clock } = clockStore(t);
+  const key = 'codex:cascade';
+  const ids = ['T1', 'T2', 'T3'].map(prompt => jobs.submit({ prompt, conversation_key: key }).job.job_id);
+  clock.value += 61 * 60_000;
+  jobs.maintain();
+  assert.equal((await jobs.status(ids[0], 0, signal())).error.code, 'queue_expired');
+  clock.value += 60_000;
+  jobs.maintain();
+  assert.equal((await jobs.status(ids[1], 0, signal())).status, 'queued', 'the next turn is not expired a minute later');
+  assert.equal(jobs.takeNext().job_id, ids[1]);
+});
+
 test('a conversation is bound to a chat only after a message was sent into it', t => {
   const { jobs, directory } = clockStore(t);
   const key = 'codex:bind';

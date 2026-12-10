@@ -60,6 +60,9 @@ const NEVER_INFER_UNSENT = new Set([
   'browser_disconnected', 'outcome_unknown', 'otter_timeout', 'otter_idle_timeout', 'client_cancelled',
   'otter_read_lost', 'otter_answer',
 ]);
+// After a failure that may still be acting on the chat (sent without a message id, or a browser
+// that went silent), the next turn of that conversation waits this long before it is sent.
+const UNCERTAIN_LANE_HOLD_MS = 120_000;
 const requestIdSchema = z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/);
 const millis = z.number().int().nonnegative().max(8.64e15);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -155,6 +158,7 @@ const minimalRecord = z.object({
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   conversation_key: conversationKeySchema.optional(),
   request_id: requestIdSchema.optional(),
+  request_aliases: z.array(requestIdSchema).max(8).optional(),
 }).passthrough();
 
 function basePublicStatus(job) {
@@ -251,22 +255,30 @@ export function createJobStore(directory, {
     writeRecord(conversationFile(job.conversation_key), url);
   }
 
-  function finish(job, outcome) {
+  function finish(job, outcome, { holdLaneMs = 0 } = {}) {
     const { prompt, upload_stage_id, recovery, not_before_ms, ...metadata } = get(job.job_id);
-    const wasActive = metadata.status === 'running' || metadata.status === 'recovering';
+    // A queued head that expires also hands its conversation to the next turn.
+    const releases = metadata.status === 'running' || metadata.status === 'recovering' || metadata.status === 'queued';
     persist({ ...metadata, ...outcome, updated_ms: now() });
     if (upload_stage_id) void cleanupUploadStage(uploadsDir, upload_stage_id);
-    if (wasActive) releaseLane(metadata.conversation_key);
+    if (releases) releaseLane(metadata.conversation_key, holdLaneMs);
   }
 
   // The next turn of a conversation that just freed up starts its queue clock now, and the
   // dispatcher is told to look again (the release may come from maintenance, not a finished run).
-  function releaseLane(key) {
+  function releaseLane(key, holdMs = 0) {
     if (key) {
       const head = [...records.values()]
         .filter(job => job.status === 'queued' && job.conversation_key === key)
         .sort((a, b) => a.order - b.order)[0];
-      if (head) persist({ ...head, queued_ms: now() });
+      if (head) {
+        const timestamp = now();
+        persist({
+          ...head,
+          queued_ms: timestamp,
+          ...(holdMs > 0 ? { not_before_ms: Math.max(head.not_before_ms ?? 0, timestamp + holdMs) } : {}),
+        });
+      }
     }
     onLaneReleased(key);
   }
@@ -419,14 +431,14 @@ export function createJobStore(directory, {
     };
   }
 
-  function fail(job, error) {
+  function fail(job, error, options) {
     const current = get(job.job_id);
     const preSubmitPhase = current.phase === undefined || current.phase === 'opening_chat';
     const submitted = current.submitted === undefined && !NEVER_INFER_UNSENT.has(error.code) &&
       (NOT_SUBMITTED_CODES.has(error.code) || preSubmitPhase)
       ? { submitted: false }
       : {};
-    finish(current, { ...submitted, status: 'failed', error: cleanError(error) });
+    finish(current, { ...submitted, status: 'failed', error: cleanError(error) }, options);
   }
 
   function canRecover(job) {
@@ -455,25 +467,30 @@ export function createJobStore(directory, {
 
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   function setAside(id, filename, raw) {
-    try { renameSync(file(id), `${file(id)}.quarantine`); } catch { /* Skipped below. */ }
+    let movedAside = false;
+    try { renameSync(file(id), `${file(id)}.quarantine`); movedAside = true; } catch { /* Left in place and skipped. */ }
     quarantined++;
     onQuarantine(filename);
     // Keep identity and idempotency of a record from a newer version as a terminal outcome.
+    // Never overwrite the only copy: convert only once the original was moved aside.
+    if (!movedAside) return;
     const minimal = raw === undefined ? null : minimalRecord.safeParse(raw);
     if (!minimal?.success || minimal.data.job_id !== id) return;
-    const { job_id, order, created_ms, fingerprint, conversation_key, request_id } = minimal.data;
-    if (request_id && requests.has(request_id)) return;
+    const { job_id, order, created_ms, fingerprint, conversation_key, request_id, request_aliases } = minimal.data;
+    const keys = [request_id, ...(request_aliases ?? [])].filter(Boolean);
+    if (keys.some(key => requests.has(key))) return;
     const record = {
       version: 1, job_id, order, created_ms, updated_ms: now(), fingerprint,
       ...(conversation_key ? { conversation_key } : {}),
       ...(request_id ? { request_id } : {}),
+      ...(request_aliases?.length ? { request_aliases } : {}),
       status: 'failed',
       error: { code: 'outcome_unknown', message: 'This record was written by another Otter2API version. Check Otter history before submitting again.' },
     };
     writeRecord(file(id), record);
     records.set(id, record);
     sequence = Math.max(sequence, order);
-    if (request_id) requests.set(request_id, id);
+    for (const key of keys) requests.set(key, id);
   }
   for (const filename of readdirSync(directory)) {
     if (!filename.endsWith('.json')) continue;
@@ -667,7 +684,8 @@ export function createJobStore(directory, {
         });
         return 'requeued';
       }
-      fail(current, error);
+      const uncertain = current.submitted === true || (current.submitted === undefined && NEVER_INFER_UNSENT.has(error.code));
+      fail(current, error, { holdLaneMs: uncertain ? UNCERTAIN_LANE_HOLD_MS : 0 });
       return 'failed';
     },
     dueRecoveries(limit) {

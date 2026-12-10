@@ -105,7 +105,7 @@ test('modern workers report progress and read a timed-out chat without dispatchi
     assert.equal(command.thread_url, url);
     if (query.startsWith('job_id=')) {
       assert.equal(command.query_message_uuid, qUuid);
-      assert.match(command.prompt_sha256, /^[a-f0-9]{64}$/);
+      assert.equal(command.prompt_sha256, undefined, 'a known message id is the only matching key');
     } else {
       assert.equal(command.query_message_uuid, undefined);
       assert.equal(command.prompt_sha256, undefined);
