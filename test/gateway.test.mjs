@@ -515,16 +515,19 @@ test('concurrent fetch_thread runs alongside active jobs, browser_busy includes 
   worker.send(JSON.stringify({ type: 'progress', id: activeCmd.id, phase: 'generating' }));
   await gateway.status(activeJob.job_id);
 
-  // Enrich browser_busy error message while active job holds run slot
+  // /v1/chat/completions queues behind the active job instead of failing with browser_busy
   const queuedJob = await (await gateway.submit({ prompt: 'Queued second task' })).json();
   assert.equal(queuedJob.status, 'queued');
-  const syncBlocked = await gateway.complete();
-  assert.equal(syncBlocked.status, 409);
-  const busyBody = await syncBlocked.json();
-  assert.equal(busyBody.error.code, 'browser_busy');
-  assert.match(busyBody.error.message, new RegExp(`active_job_id=${activeJob.job_id}`));
-  assert.match(busyBody.error.message, /phase=generating/);
-  assert.match(busyBody.error.message, /queued_jobs=1/);
+  const syncAbort = new AbortController();
+  const syncQueued = fetch(`${gateway.base}/v1/chat/completions`, {
+    method: 'POST', headers: { ...gateway.headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(input), signal: syncAbort.signal,
+  });
+  await new Promise(r => setTimeout(r, 40));
+  const healthQueued = await (await fetch(`${gateway.base}/health`, { headers: gateway.headers })).json();
+  assert.equal(healthQueued.queued_jobs, 2);
+  syncAbort.abort();
+  await assert.rejects(syncQueued, { name: 'AbortError' });
 
   // Concurrent fetch_thread succeeds while activeCmd is running
   const incomingRead = new Promise(resolve => worker.on('message', payload => {
@@ -611,15 +614,27 @@ test('parallel worker runs up to max_concurrency jobs across agents, serializes 
   assert.equal(healthBusy.max_concurrency, 3);
   assert.equal(healthBusy.queued_jobs, 1);
 
-  const syncOverflow = await gateway.complete();
-  assert.equal(syncOverflow.status, 409);
-  assert.match((await syncOverflow.json()).error.message, /active_jobs=3\/3/);
+  const syncOverflowAbort = new AbortController();
+  const syncOverflow = fetch(`${gateway.base}/v1/chat/completions`, {
+    method: 'POST', headers: { ...gateway.headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(input), signal: syncOverflowAbort.signal,
+  });
+  await new Promise(r => setTimeout(r, 40));
+  const healthOverflow = await (await fetch(`${gateway.base}/health`, { headers: gateway.headers })).json();
+  assert.equal(healthOverflow.queued_jobs, 2);
+  syncOverflowAbort.abort();
+  await assert.rejects(syncOverflow, { name: 'AbortError' });
 
-  // Let the 3rd slot (syncThirdSlot) time out at 140ms; worker socket stays open and Alpha + Beta remain running
+  // Let the 3rd slot (syncThirdSlot) time out at 140ms; the job keeps running in the background (not cancelled)
   const syncExpired = await syncThirdSlot;
   assert.equal(syncExpired.status, 504);
-  assert.equal((await syncExpired.json()).error.code, 'otter_timeout');
-  assert.ok(inbound.some(m => m.type === 'cancel' && m.id === runSync.id));
+  const expiredBody = await syncExpired.json();
+  assert.equal(expiredBody.error.code, 'otter_timeout');
+  assert.equal(inbound.some(m => m.type === 'cancel' && m.id === runSync.id), false);
+  const syncJobId = expiredBody.error.message.match(/job_id ([0-9a-f-]+)/)?.[1];
+  assert.ok(syncJobId);
+  worker.send(JSON.stringify({ type: 'result', id: runSync.id, text: 'Sync late answer', thread_url: 'https://otter.ai/otter-chat?threadUUID=cccccccc-cccc-4ccc-8ccc-cccccccccccc' }));
+  assert.equal((await gateway.status(syncJobId, 1000)).status, 'ready_for_review');
   assert.equal(worker.readyState, WebSocket.OPEN);
   assert.equal((await gateway.status(a1.job_id)).status, 'running');
   assert.equal((await gateway.status(b1.job_id)).status, 'running');
@@ -629,15 +644,47 @@ test('parallel worker runs up to max_concurrency jobs across agents, serializes 
   worker.send(JSON.stringify({ type: 'result', id: runA1.id, text: 'Alpha 1 answer', thread_url: urlAlpha }));
   assert.equal((await gateway.status(a1.job_id, 1_000)).status, 'ready_for_review');
 
-  const runsAfterAlpha = await waitForRuns(4);
-  const runA2 = runsAfterAlpha[3];
-  assert.ok(runA2.prompt.includes('Alpha turn 2'));
+  // syncOverflow stayed queued after its HTTP client aborted and took the freed slot; Alpha turn 2 runs when Alpha 1 finishes.
+  const runsAfterAlpha = await waitForRuns(5);
+  const runA2 = runsAfterAlpha.find(r => r.prompt.includes('Alpha turn 2'));
+  assert.ok(runA2);
   assert.equal(runA2.thread_url, urlAlpha);
 
   worker.send(JSON.stringify({ type: 'result', id: runB1.id, text: 'Beta 1 answer', thread_url: urlBeta }));
   worker.send(JSON.stringify({ type: 'result', id: runA2.id, text: 'Alpha 2 answer', thread_url: urlAlpha }));
   assert.equal((await gateway.status(b1.job_id, 1_000)).status, 'ready_for_review');
   assert.equal((await gateway.status(a2.job_id, 1_000)).status, 'ready_for_review');
+});
+
+test('/v1/chat/completions queues behind busy slots and returns the OpenAI response once completed', async t => {
+  const jobsDir = await mkdtemp(join(tmpdir(), 'otter2api-sync-queue-'));
+  t.after(() => rm(jobsDir, { recursive: true, force: true }));
+  const gateway = await start(t, { jobsDir });
+  const worker = await connectWorker(gateway, true, true, true);
+  // max_concurrency defaults to 1 in connectWorker
+  const firstRun = once(worker, 'message');
+  const first = await (await gateway.submit({ prompt: 'First in slot' })).json();
+  const run1 = JSON.parse((await firstRun)[0]);
+
+  const completionPromise = gateway.complete({ model: 'otter', messages: [{ role: 'user', content: 'Wait in queue' }] });
+  await new Promise(r => setTimeout(r, 40));
+  const health = await (await fetch(`${gateway.base}/health`, { headers: gateway.headers })).json();
+  assert.equal(health.queued_jobs, 1);
+
+  const secondRun = once(worker, 'message');
+  const url = 'https://otter.ai/otter-chat?threadUUID=dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  worker.send(JSON.stringify({ type: 'result', id: run1.id, text: 'First answer', thread_url: url }));
+  assert.equal((await gateway.status(first.job_id, 1_000)).status, 'ready_for_review');
+
+  const run2 = JSON.parse((await secondRun)[0]);
+  assert.match(run2.prompt, /Wait in queue/);
+  worker.send(JSON.stringify({ type: 'result', id: run2.id, text: 'Queued completion answer', thread_url: url }));
+
+  const res = await completionPromise;
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.choices[0].message.content, 'Queued completion answer');
+  assert.equal(body.otter_thread_url, url);
 });
 
 test('stages local files for POST /v1/jobs, streams chunks over WebSocket, cleans staging, and enforces idempotency', async t => {

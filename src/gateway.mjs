@@ -839,6 +839,58 @@ export function createGateway({
       }
       if (req.method === 'POST' && req.url === '/v1/chat/completions') {
         const { prompt, files } = prepareCompletion(await readBody(req));
+        if (caller.signal.aborted) return;
+        if (jobs && !storeFailed) {
+          if (worker?.readyState !== WebSocket.OPEN) throw failure('browser_offline');
+          if (!workerSupportsWork || (files.length > 0 && !workerSupportsFiles)) throw failure('browser_upgrade_required');
+          let attachments = [];
+          let stageId;
+          if (files.length > 0) {
+            const uploadsRoot = await useStore(store => {
+              store.maintain();
+              if (store.pendingCount() >= store.maxPending()) {
+                throw new GatewayError(429, 'queue_full', 'The job queue is full.');
+              }
+              return store.uploadsDir();
+            });
+            stageId = `stage-${randomUUID()}`;
+            const staged = await stageFiles(files, uploadsRoot, stageId, { blockedRoots: blockedUploadRoots });
+            attachments = staged.attachments;
+          }
+          let job;
+          try {
+            ({ job } = await useStore(store => store.submit({
+              source_urls: [],
+              prompt,
+              ...(attachments.length > 0 ? { attachments, upload_stage_id: stageId } : {}),
+            })));
+          } catch (error) {
+            if (stageId) await cleanupUploadStage(jobs.uploadsDir(), stageId);
+            throw error;
+          }
+          pump();
+          const deadline = Date.now() + timeoutMs;
+          const pending = status => status === 'queued' || status === 'running' || status === 'recovering';
+          while (pending(job.status) && !caller.signal.aborted && deadline - Date.now() > 50) {
+            job = await useStore(store => store.status(job.job_id, Math.max(1, Math.min(25_000, deadline - Date.now())), caller.signal));
+          }
+          if (caller.signal.aborted) return;
+          if (job.status === 'ready_for_review') {
+            return json(res, 200, {
+              id: `chatcmpl-${job.job_id}`,
+              object: 'chat.completion',
+              created: Math.floor(Date.now() / 1_000),
+              model: MODEL,
+              choices: [{ index: 0, message: { role: 'assistant', content: job.result.answer }, finish_reason: 'stop' }],
+              otter_thread_url: job.result.otter_thread_url,
+            });
+          }
+          if (job.status === 'failed') {
+            const status = Object.hasOwn(errors, job.error.code) ? errors[job.error.code][0] : 502;
+            throw new GatewayError(status, job.error.code, job.error.message);
+          }
+          throw new GatewayError(504, 'otter_timeout', `${errors.otter_timeout[1]} (job_id ${job.job_id})`);
+        }
         let runOptions;
         let cleanupSync;
         if (files.length > 0) {
